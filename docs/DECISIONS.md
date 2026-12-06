@@ -1,0 +1,16 @@
+# Architecture decision register
+
+Each nontrivial decision gets `docs/adr/NNNN-short-name.md` with: Status / Context / Decision / Alternatives / Consequences / Rollback / Verification.
+
+| ADR | Status | Decision required |
+|---|---|---|
+| 0001 | Proposed | Rust native UI (`egui/eframe`) and accessibility check |
+| 0002 | Proposed | SQLite schema, transaction pattern and vector adapter |
+| 0003 | Proposed | Windows filesystem monitoring backends (watcher + USN fallback) |
+| 0004 | Proposed | Embedding model licensing/versioning and ONNX Runtime packaging |
+| 0005 | Proposed | File parser isolation and supported formats |
+| 0006 | Proposed | Privacy classifications and outbound LLM evidence consent |
+| 0007 | Proposed | Default roots/exclusions/symlink and offline-volume semantics |
+| 0008 | Proposed | Windows portable ZIP vs optional installer and signing |
+| 0009 | Proposed | OCR and optional model distribution policy |
+| 0010 | Proposed | Reverse-image match classification and threshold calibration |
