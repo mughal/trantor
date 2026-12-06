@@ -60,3 +60,18 @@ pub fn pick_folder() -> Option<PathBuf> {
         None
     }
 }
+
+/// Native folder picker for the user's own embedding model.
+#[must_use]
+pub fn pick_model_folder() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        rfd::FileDialog::new()
+            .set_title("Choose the folder with model.onnx and tokenizer.json")
+            .pick_folder()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}

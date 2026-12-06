@@ -12,9 +12,11 @@ use egui_extras::{Column, TableBuilder};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use trantor_app::facts::{FileFacts, file_facts};
-use trantor_app::{AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp};
-use trantor_desktop::state::{DesktopState, ListItem, View};
-use trantor_domain::{FileId, FileState, RootState, Timestamp};
+use trantor_app::{
+    AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp, SemanticState, semantic_copy,
+};
+use trantor_desktop::state::{DesktopState, ListItem, View, download_progress};
+use trantor_domain::{FileId, FileState, MatchKind, RootState, Timestamp};
 
 const REFRESH_EVERY: Duration = Duration::from_millis(1500);
 /// Preferred window size in points; shrunk to fit smaller or scaled screens.
@@ -307,6 +309,10 @@ impl TrantorApp {
                     ui.close();
                     self.state.open_folders();
                 }
+                if ui.button("Settings…").clicked() {
+                    ui.close();
+                    self.state.open_settings();
+                }
                 ui.separator();
                 if ui.button("Exit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -332,6 +338,11 @@ impl TrantorApp {
                 {
                     ui.close();
                     self.state.toggle_pause();
+                }
+                ui.separator();
+                if ui.button("Search by meaning…").clicked() {
+                    ui.close();
+                    self.state.open_settings();
                 }
             });
             ui.menu_button("Help", |ui| {
@@ -597,6 +608,24 @@ impl TrantorApp {
                 ui.label(RichText::new("indexing…").weak());
             }
         });
+        if self.state.semantic.offer && !self.state.offer_open {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(semantic_copy::TITLE).strong());
+                        if ui.button("Tell me more").clicked() {
+                            self.state.offer_open = true;
+                        }
+                        if ui.small_button(semantic_copy::NOT_NOW_BUTTON).clicked() {
+                            self.state.not_now();
+                        }
+                    });
+                });
+        }
         ui.add_space(10.0);
         let avail = ui.available_width();
         let cols = if avail > 900.0 { 3 } else { 2 };
@@ -932,8 +961,17 @@ impl TrantorApp {
                                 .as_deref()
                                 .map(|l| format!("[{l}] "))
                                 .unwrap_or_default();
-                            ui.label(RichText::new(format!("{loc}{ex}")).italics())
-                                .on_hover_text(&item.folder);
+                            let kind = if item.match_kind == Some(MatchKind::Semantic) {
+                                "≈ "
+                            } else {
+                                ""
+                            };
+                            ui.label(RichText::new(format!("{kind}{loc}{ex}")).italics())
+                                .on_hover_text(if kind.is_empty() {
+                                    item.folder.clone()
+                                } else {
+                                    format!("Similar meaning. {}", item.folder)
+                                });
                         }
                         None => {
                             ui.label(RichText::new(&item.folder).weak());
@@ -1046,11 +1084,11 @@ impl TrantorApp {
                 if let Some(m) = item.match_kind {
                     ui.label(RichText::new("Matched").weak());
                     ui.label(match m {
-                        trantor_domain::MatchKind::ExactFilename => "exact file name",
-                        trantor_domain::MatchKind::Filename => "file name",
-                        trantor_domain::MatchKind::Path => "folder path",
-                        trantor_domain::MatchKind::Content => "content",
-                        trantor_domain::MatchKind::Semantic => "meaning",
+                        MatchKind::ExactFilename => "exact file name",
+                        MatchKind::Filename => "file name",
+                        MatchKind::Path => "folder path",
+                        MatchKind::Content => "words in the text",
+                        MatchKind::Semantic => "similar meaning",
                     });
                     ui.end_row();
                 }
@@ -1063,9 +1101,16 @@ impl TrantorApp {
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(match &item.location {
-                            Some(loc) => format!("Found in the text, {loc}"),
-                            None => "Found in the text".to_owned(),
+                        RichText::new({
+                            let head = if item.match_kind == Some(MatchKind::Semantic) {
+                                "Similar meaning"
+                            } else {
+                                "Found in the text"
+                            };
+                            match &item.location {
+                                Some(loc) => format!("{head}, {loc}"),
+                                None => head.to_owned(),
+                            }
                         })
                         .strong(),
                     );
@@ -1312,10 +1357,222 @@ impl TrantorApp {
         self.about_open = open;
     }
 
+    // ---- semantic search ------------------------------------------------
+
+    /// Download progress, loading, failure and "done" lines shared by the
+    /// offer and the settings window. Returns true when it drew something
+    /// (so the caller hides its own buttons).
+    fn model_progress(&mut self, ui: &mut egui::Ui, in_offer: bool) -> bool {
+        match self.state.semantic.state.clone() {
+            SemanticState::Downloading { done, total } => {
+                let frac = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.label("Downloading the search model…");
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(download_progress(done, total))
+                        .desired_width(360.0),
+                );
+                if ui.button("Cancel").clicked() {
+                    self.state.cancel_download();
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+                true
+            }
+            SemanticState::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Getting the search model ready…");
+                });
+                ui.label(
+                    RichText::new("This starts once Trantor has finished reading new files.")
+                        .weak(),
+                );
+                true
+            }
+            SemanticState::Failed(msg) => {
+                ui.colored_label(ui.visuals().error_fg_color, msg);
+                ui.horizontal(|ui| {
+                    if ui.button("Try again").clicked() {
+                        self.state.download_model();
+                    }
+                    if in_offer {
+                        if ui.button(semantic_copy::NOT_NOW_BUTTON).clicked() {
+                            self.state.not_now();
+                        }
+                    } else if ui.button("Turn off").clicked() {
+                        self.state.disable_semantic();
+                    }
+                });
+                true
+            }
+            SemanticState::Ready if self.state.model_ready_note => {
+                ui.label(semantic_copy::AFTER_DOWNLOAD);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// First-run offer: what semantic search does, why it is a download and
+    /// that it stays private. Stays open to show the download.
+    fn offer_window(&mut self, ctx: &egui::Context) {
+        if !self.state.offer_open || self.state.semantic.state == SemanticState::Unavailable {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Optional: smarter search")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .default_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.heading(semantic_copy::TITLE);
+                ui.add_space(6.0);
+                ui.label(semantic_copy::PITCH);
+                ui.add_space(6.0);
+                ui.label(semantic_copy::PRIVACY);
+                ui.label(RichText::new(semantic_copy::WHY_SEPARATE).weak());
+                ui.add_space(10.0);
+                if self.model_progress(ui, true) {
+                    if self.state.semantic.state == SemanticState::Ready
+                        && ui.button("OK").clicked()
+                    {
+                        close = true;
+                    }
+                } else if self.state.semantic.state == SemanticState::Ready {
+                    close = true;
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new(semantic_copy::DOWNLOAD_BUTTON).strong())
+                            .clicked()
+                        {
+                            self.state.download_model();
+                        }
+                        if ui.button(semantic_copy::NOT_NOW_BUTTON).clicked() {
+                            self.state.not_now();
+                        }
+                    });
+                }
+            });
+        if close || !open {
+            self.state.close_offer();
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.state.settings_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Settings")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.heading("Semantic search");
+                ui.label(RichText::new(semantic_copy::TITLE).weak());
+                ui.add_space(6.0);
+                let st = self.state.semantic.clone();
+                if st.state == SemanticState::Unavailable {
+                    ui.label("Search by meaning is not included in this build of Trantor.");
+                    return;
+                }
+                egui::Grid::new("semantic_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Status").weak());
+                        ui.label(match &st.state {
+                            SemanticState::Off => "Off (searching names and exact words only)",
+                            SemanticState::Downloading { .. } => "Downloading",
+                            SemanticState::Loading => "Getting ready",
+                            SemanticState::Ready => "On",
+                            SemanticState::Failed(_) => "Problem",
+                            SemanticState::Unavailable => "Not available",
+                        });
+                        ui.end_row();
+                        if let Some(m) = &st.model_name {
+                            ui.label(RichText::new("Model").weak());
+                            ui.label(m);
+                            ui.end_row();
+                        }
+                        if st.state == SemanticState::Ready {
+                            ui.label(RichText::new("Text passages").weak());
+                            ui.label(if st.pending > 0 {
+                                format!(
+                                    "{} understood, {} still to read",
+                                    with_thousands(st.embedded),
+                                    with_thousands(st.pending)
+                                )
+                            } else {
+                                format!("{} understood", with_thousands(st.embedded))
+                            });
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(8.0);
+                let busy = self.model_progress(ui, false);
+                if !busy && st.state == SemanticState::Off {
+                    ui.label(semantic_copy::PITCH);
+                    ui.label(RichText::new(semantic_copy::PRIVACY).weak());
+                    ui.add_space(4.0);
+                    if ui
+                        .button(RichText::new(semantic_copy::DOWNLOAD_BUTTON).strong())
+                        .clicked()
+                    {
+                        self.state.download_model();
+                    }
+                }
+                if st.state == SemanticState::Ready
+                    && ui.button("Turn off search by meaning").clicked()
+                {
+                    self.state.disable_semantic();
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(RichText::new(semantic_copy::OWN_MODEL).weak());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.state.model_folder_input)
+                            .hint_text("Folder with model.onnx")
+                            .desired_width(250.0),
+                    );
+                    if cfg!(windows)
+                        && ui.button("Browse…").clicked()
+                        && let Some(p) = actions::pick_model_folder()
+                    {
+                        self.state.model_folder_input = p.display().to_string();
+                    }
+                    if ui.button("Use this folder").clicked() {
+                        self.state.use_model_folder();
+                    }
+                });
+            });
+        if !open {
+            self.state.settings_open = false;
+        }
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let status = self.state.status_text();
-            if self.state.health.scanning.is_some() {
+            if self.state.health.scanning.is_some()
+                || matches!(
+                    self.state.semantic.state,
+                    SemanticState::Downloading { .. } | SemanticState::Loading
+                )
+            {
                 ui.spinner();
             }
             let warn = self.state.health.last_error.is_some();
@@ -1445,6 +1702,8 @@ impl eframe::App for TrantorApp {
         });
         self.folders_window(&ctx);
         self.about_window(&ctx);
+        self.offer_window(&ctx);
+        self.settings_window(&ctx);
         self.remove_dialog(&ctx);
     }
 }

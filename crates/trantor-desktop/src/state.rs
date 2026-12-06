@@ -6,12 +6,23 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
     AppCommands, BrowseOrder, BrowseRequest, CategoryCounts, DuplicateCounts, FileCategory,
-    IndexHealth, suggested_folders,
+    IndexHealth, SemanticState, SemanticStatus, semantic_copy, suggested_folders,
 };
 use trantor_domain::{
     FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
     SearchRequest, Timestamp,
 };
+
+/// "12 of 134 MB" (or "12 MB" while the size is unknown).
+#[must_use]
+pub fn download_progress(done: u64, total: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if total == 0 {
+        format!("{} MB", done / MB)
+    } else {
+        format!("{} of {} MB", done / MB, total.div_ceil(MB))
+    }
+}
 
 /// Rows shown per listing page.
 pub const PAGE_SIZE: u32 = 200;
@@ -214,6 +225,20 @@ pub struct DesktopState<A: AppCommands> {
     pub folders_open: bool,
     /// Visible file count per root, refreshed while the folders window is open.
     pub root_files: HashMap<RootId, u64>,
+    /// Semantic search state, refreshed with the rest.
+    pub semantic: SemanticStatus,
+    /// The "Search by meaning" offer is on screen.
+    pub offer_open: bool,
+    /// The offer was shown (or closed) this session; don't pop it up again.
+    offer_shown: bool,
+    /// A download or model load is under way and its outcome not yet told.
+    awaiting_model: bool,
+    /// Shown once the model is ready after a download or folder choice.
+    pub model_ready_note: bool,
+    /// The settings window is open.
+    pub settings_open: bool,
+    /// Text box for the user's own model folder.
+    pub model_folder_input: String,
 }
 
 impl<A: AppCommands> DesktopState<A> {
@@ -256,12 +281,113 @@ impl<A: AppCommands> DesktopState<A> {
             folder_input: String::new(),
             folders_open: false,
             root_files: HashMap::new(),
+            semantic: SemanticStatus::default(),
+            offer_open: false,
+            offer_shown: false,
+            awaiting_model: false,
+            model_ready_note: false,
+            settings_open: false,
+            model_folder_input: String::new(),
         };
         s.refresh();
         if s.roots.is_empty() {
             s.view = View::Setup;
+        } else {
+            s.maybe_offer();
         }
         s
+    }
+
+    /// Pop up the semantic search offer once per session, when the app
+    /// says it should be offered and there is something indexed to search.
+    fn maybe_offer(&mut self) {
+        if self.semantic.offer && !self.offer_shown && !self.roots.is_empty() {
+            self.offer_open = true;
+            self.offer_shown = true;
+        }
+    }
+
+    fn load_semantic(&mut self) {
+        self.semantic = self.app.semantic_status();
+        if self.awaiting_model {
+            match &self.semantic.state {
+                SemanticState::Ready => {
+                    self.awaiting_model = false;
+                    self.model_ready_note = true;
+                }
+                SemanticState::Failed(_) | SemanticState::Off | SemanticState::Unavailable => {
+                    self.awaiting_model = false;
+                }
+                SemanticState::Downloading { .. } | SemanticState::Loading => {}
+            }
+        }
+    }
+
+    /// "Download search model": start the download in the background. The
+    /// offer window stays open to show progress.
+    pub fn download_model(&mut self) {
+        self.error = None;
+        self.model_ready_note = false;
+        if self.report(self.app.download_semantic_model()).is_some() {
+            self.awaiting_model = true;
+        }
+        self.load_semantic();
+    }
+
+    pub fn cancel_download(&mut self) {
+        self.app.cancel_semantic_download();
+        self.awaiting_model = false;
+        self.load_semantic();
+    }
+
+    /// "Not now" on the offer: remember it, close the offer and say where
+    /// to find it later.
+    pub fn not_now(&mut self) {
+        let _ = self.report(self.app.dismiss_semantic_offer());
+        self.offer_open = false;
+        self.set_notice(semantic_copy::SETTINGS_HINT);
+        self.load_semantic();
+    }
+
+    /// Close the offer window without deciding (it comes back next launch).
+    pub fn close_offer(&mut self) {
+        self.offer_open = false;
+        self.model_ready_note = false;
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.load_semantic();
+    }
+
+    /// Use the folder typed in (or picked for) the "own model" box.
+    pub fn use_model_folder(&mut self) {
+        let typed = self.model_folder_input.trim().to_owned();
+        if typed.is_empty() {
+            self.error = Some("Type or choose the folder that holds model.onnx".into());
+            return;
+        }
+        self.error = None;
+        self.model_ready_note = false;
+        if self
+            .report(
+                self.app
+                    .use_semantic_model_folder(std::path::Path::new(&typed)),
+            )
+            .is_some()
+        {
+            self.awaiting_model = true;
+            self.model_folder_input.clear();
+        }
+        self.load_semantic();
+    }
+
+    pub fn disable_semantic(&mut self) {
+        if self.report(self.app.disable_semantic()).is_some() {
+            self.set_notice("Search by meaning is off; your files are untouched");
+        }
+        self.model_ready_note = false;
+        self.load_semantic();
     }
 
     /// Show a short confirmation in the footer for a few seconds.
@@ -300,6 +426,7 @@ impl<A: AppCommands> DesktopState<A> {
         if let Some(h) = self.report(self.app.index_health()) {
             self.health = h;
         }
+        self.load_semantic();
         if let Some(c) = self.report(self.app.category_counts(self.root_filter)) {
             self.counts = c;
         }
@@ -633,6 +760,7 @@ impl<A: AppCommands> DesktopState<A> {
         self.refresh();
         if !self.roots.is_empty() {
             self.show_dashboard();
+            self.maybe_offer();
         }
     }
 
@@ -669,6 +797,11 @@ impl<A: AppCommands> DesktopState<A> {
         if self.app.is_paused() {
             return "Indexing paused".into();
         }
+        if let Some((n, at)) = &self.notice
+            && at.elapsed() < NOTICE_FOR
+        {
+            return n.clone();
+        }
         if let Some(id) = self.health.scanning {
             let name = self
                 .roots
@@ -680,6 +813,15 @@ impl<A: AppCommands> DesktopState<A> {
                 self.health.scan_discovered
             );
         }
+        if let SemanticState::Downloading { done, total } = self.semantic.state {
+            return format!(
+                "Downloading search model: {}",
+                download_progress(done, total)
+            );
+        }
+        if self.semantic.state == SemanticState::Loading {
+            return "Loading search model".into();
+        }
         if self.health.documents_pending > 0 {
             return format!(
                 "Reading documents: {} waiting",
@@ -689,10 +831,11 @@ impl<A: AppCommands> DesktopState<A> {
         if self.health.queued > 0 {
             return format!("{} folder scan(s) waiting", self.health.queued);
         }
-        if let Some((n, at)) = &self.notice
-            && at.elapsed() < NOTICE_FOR
-        {
-            return n.clone();
+        if self.semantic.state == SemanticState::Ready && self.semantic.pending > 0 {
+            return format!(
+                "Reading documents for meaning: {} left",
+                self.semantic.pending
+            );
         }
         if self.roots.is_empty() {
             "Choose folders to index".into()
@@ -832,5 +975,183 @@ mod tests {
         let mut s = state();
         assert!(!s.add_folder(PathBuf::from("/tmp")));
         assert!(s.error.is_some());
+    }
+
+    /// Mock index plus a scripted semantic engine.
+    struct Semantic {
+        inner: MockApp,
+        status: std::sync::Mutex<SemanticStatus>,
+    }
+
+    impl Semantic {
+        fn set(&self, f: impl FnOnce(&mut SemanticStatus)) {
+            f(&mut self.status.lock().expect("status lock"));
+        }
+    }
+
+    impl AppCommands for Semantic {
+        fn search(
+            &self,
+            r: &SearchRequest,
+        ) -> trantor_domain::TrantorResult<trantor_domain::SearchPage> {
+            self.inner.search(r)
+        }
+        fn roots(&self) -> trantor_domain::TrantorResult<Vec<ScanRoot>> {
+            self.inner.roots()
+        }
+        fn add_root(&self, p: &std::path::Path) -> trantor_domain::TrantorResult<ScanRoot> {
+            self.inner.add_root(p)
+        }
+        fn remove_root(&self, id: RootId) -> trantor_domain::TrantorResult<()> {
+            self.inner.remove_root(id)
+        }
+        fn category_counts(
+            &self,
+            r: Option<RootId>,
+        ) -> trantor_domain::TrantorResult<CategoryCounts> {
+            self.inner.category_counts(r)
+        }
+        fn list_files(
+            &self,
+            r: &BrowseRequest,
+        ) -> trantor_domain::TrantorResult<trantor_app::BrowsePage> {
+            self.inner.list_files(r)
+        }
+        fn duplicate_counts(
+            &self,
+            r: Option<RootId>,
+        ) -> trantor_domain::TrantorResult<DuplicateCounts> {
+            self.inner.duplicate_counts(r)
+        }
+        fn list_duplicates(
+            &self,
+            r: &BrowseRequest,
+        ) -> trantor_domain::TrantorResult<trantor_app::DuplicatePage> {
+            self.inner.list_duplicates(r)
+        }
+        fn index_health(&self) -> trantor_domain::TrantorResult<IndexHealth> {
+            self.inner.index_health()
+        }
+        fn pause_indexing(&self) -> trantor_domain::TrantorResult<()> {
+            self.inner.pause_indexing()
+        }
+        fn resume_indexing(&self) -> trantor_domain::TrantorResult<()> {
+            self.inner.resume_indexing()
+        }
+        fn is_paused(&self) -> bool {
+            self.inner.is_paused()
+        }
+        fn request_rescan(&self, r: RootId) -> trantor_domain::TrantorResult<()> {
+            self.inner.request_rescan(r)
+        }
+        fn semantic_status(&self) -> SemanticStatus {
+            self.status.lock().expect("status lock").clone()
+        }
+        fn download_semantic_model(&self) -> trantor_domain::TrantorResult<()> {
+            self.set(|s| {
+                s.offer = false;
+                s.state = SemanticState::Downloading {
+                    done: 0,
+                    total: 134 * 1024 * 1024,
+                };
+            });
+            Ok(())
+        }
+        fn cancel_semantic_download(&self) {
+            self.set(|s| s.state = SemanticState::Off);
+        }
+        fn dismiss_semantic_offer(&self) -> trantor_domain::TrantorResult<()> {
+            self.set(|s| s.offer = false);
+            Ok(())
+        }
+        fn disable_semantic(&self) -> trantor_domain::TrantorResult<()> {
+            self.set(|s| s.state = SemanticState::Off);
+            Ok(())
+        }
+    }
+
+    fn semantic_state() -> DesktopState<Semantic> {
+        let app = Semantic {
+            inner: MockApp::with_sample_data(),
+            status: std::sync::Mutex::new(SemanticStatus {
+                state: SemanticState::Off,
+                offer: true,
+                download_bytes: 134 * 1024 * 1024,
+                ..SemanticStatus::default()
+            }),
+        };
+        DesktopState::with_suggestions(app, Vec::new())
+    }
+
+    #[test]
+    fn offer_pops_up_once_and_not_now_is_remembered() {
+        let mut s = semantic_state();
+        assert!(s.offer_open, "offer shows on launch when the app asks");
+        s.close_offer();
+        s.refresh();
+        assert!(!s.offer_open, "closing keeps it shut for this session");
+        assert!(s.semantic.offer, "but the dashboard banner still offers it");
+        s.not_now();
+        assert!(!s.semantic.offer);
+        assert!(s.status_text().contains("Settings"));
+    }
+
+    #[test]
+    fn download_shows_progress_then_ready_note_and_footer_backlog() {
+        let mut s = semantic_state();
+        s.download_model();
+        assert!(matches!(
+            s.semantic.state,
+            SemanticState::Downloading { .. }
+        ));
+        assert_eq!(s.status_text(), "Downloading search model: 0 of 134 MB");
+        s.app().set(|st| st.state = SemanticState::Loading);
+        s.refresh();
+        assert_eq!(s.status_text(), "Loading search model");
+        assert!(!s.model_ready_note);
+        s.app().set(|st| {
+            st.state = SemanticState::Ready;
+            st.pending = 42;
+        });
+        s.refresh();
+        assert!(s.model_ready_note);
+        // Folder scans come first; once they are done the backlog shows.
+        s.health.queued = 0;
+        s.health.documents_pending = 0;
+        assert_eq!(s.status_text(), "Reading documents for meaning: 42 left");
+        s.disable_semantic();
+        assert_eq!(s.semantic.state, SemanticState::Off);
+    }
+
+    #[test]
+    fn cancelled_download_shows_no_ready_note() {
+        let mut s = semantic_state();
+        s.download_model();
+        s.cancel_download();
+        s.app().set(|st| st.state = SemanticState::Ready);
+        s.refresh();
+        assert!(!s.model_ready_note);
+    }
+
+    #[test]
+    fn own_model_folder_needs_a_path() {
+        let mut s = semantic_state();
+        s.use_model_folder();
+        assert!(s.error.is_some());
+        s.model_folder_input = "/models/mine".into();
+        s.use_model_folder();
+        // The scripted app has no folder support: the error is shown.
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("not in this build"))
+        );
+    }
+
+    #[test]
+    fn mock_build_never_offers_semantic_search() {
+        let s = state();
+        assert!(!s.offer_open);
+        assert_eq!(s.semantic.state, SemanticState::Unavailable);
     }
 }
