@@ -227,7 +227,10 @@ fn background_indexer_scans_requested_roots_and_respects_pause() {
         a.index_health()
             .is_ok_and(|h| h.files_known == 7 && h.queued == 0 && h.scanning.is_none())
     }));
-    assert!(app.index_health().expect("h").is_complete());
+    // Document text is read after the scan, so completeness can lag a little.
+    assert!(wait_for(&app, |a| a
+        .index_health()
+        .is_ok_and(|h| h.is_complete())));
 }
 
 #[test]
