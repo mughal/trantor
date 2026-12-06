@@ -55,9 +55,10 @@ pub enum SymlinkPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HiddenFilePolicy {
+    /// Default per ADR-0007: users keep real work in hidden/dot folders; exclusion lists still apply.
     #[default]
-    Skip,
     Include,
+    Skip,
 }
 
 /// Inclusion/exclusion policy for one root.
@@ -138,7 +139,7 @@ mod tests {
         let p = RootPolicy::default();
         assert!(!p.allow_network);
         assert_eq!(p.symlinks, SymlinkPolicy::RecordOnly);
-        assert_eq!(p.hidden, HiddenFilePolicy::Skip);
+        assert_eq!(p.hidden, HiddenFilePolicy::Include);
         assert!(p.exclude_globs.iter().any(|g| g.contains(".ssh")));
     }
 

@@ -18,8 +18,8 @@ types independently.
    in `trantor-domain::job` and the queue will live in `trantor-storage`.
 2. **`trantor-domain` owns all shared contracts** and depends on no Trantor crate:
    - Typed UUID IDs: `RootId`, `FileId`, `ChunkId`, `JobId`, `EventId`.
-   - Roots: `ScanRoot`, `RootPolicy` (conservative defaults: symlinks recorded
-     not followed, hidden files skipped, network roots opt-in, common cache and
+   - Roots: `ScanRoot`, `RootPolicy` (defaults per ADR-0007: symlinks recorded
+     not followed, hidden files included, network roots opt-in, common cache and
      secret directories excluded), `RootState`.
    - Files: `FileRecord`, `FileState`, `IndexStage`, `ExtractorStatus`,
      `HashState`, `FileIdentity`.
