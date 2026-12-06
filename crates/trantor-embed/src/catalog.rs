@@ -75,8 +75,9 @@ pub const BGE_SMALL_EN: BuiltinModel = BuiltinModel {
     license: "MIT",
     pooling: Pooling::Cls,
     query_prefix: "Represent this sentence for searching relevant passages: ",
-    // BGE scores unrelated English text around 0.4-0.55.
-    min_similarity: 0.6,
+    // BGE scores unrelated English text around 0.4-0.5; 0.6 missed some
+    // clear paraphrases in testing on Windows.
+    min_similarity: 0.55,
     files: &[
         ModelFile {
             name: crate::MODEL_FILE,

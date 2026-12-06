@@ -243,11 +243,16 @@ fn model(app: &LocalApp, command: ModelCommand) -> TrantorResult<ExitCode> {
         ModelCommand::Status => app.prepare_semantic()?,
         ModelCommand::Download => {
             app.download_semantic_model()?;
+            let mut last_mb = u64::MAX;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 match app.semantic_status().state {
                     SemanticState::Downloading { done, total } => {
-                        eprint!("\r  {} of {} MB", done / 1_000_000, total / 1_000_000);
+                        // Print only when the whole-MB figure changes.
+                        if done / 1_000_000 != last_mb {
+                            last_mb = done / 1_000_000;
+                            eprint!("\r  {} of {} MB", last_mb, total / 1_000_000);
+                        }
                     }
                     SemanticState::Failed(e) => {
                         eprintln!();
