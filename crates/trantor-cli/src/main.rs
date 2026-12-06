@@ -1,16 +1,21 @@
 //! `trantor-cli`: command-line entry point.
 //!
-//! Phase 0 commands:
 //! - `--version` prints the build version.
 //! - `doctor` runs local, offline self-checks and reports capability status.
-//! - `search <query>` runs against synthetic mock data (clearly labelled).
+//! - `roots add|list|remove` manages the folders Trantor may index.
+//! - `scan [ROOT]` scans one root (or all) in the foreground.
+//! - `search <query>` searches file names in the real index.
+//!
+//! The index lives in the per-user data directory (`TRANTOR_DATA_DIR`
+//! overrides it), shared with the desktop app.
 
 mod doctor;
 
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use trantor_app::{AppCommands, MockApp};
-use trantor_domain::{SearchMode, SearchRequest};
+use trantor_app::{AppCommands, LocalApp, LocalOptions};
+use trantor_domain::{CancelToken, FileState, RootId, SearchMode, SearchRequest, TrantorResult};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,57 +37,189 @@ enum Command {
         #[arg(long)]
         check_database: bool,
     },
-    /// Search synthetic mock data (Phase 0 placeholder; no real index yet).
+    /// Manage the folders Trantor may index.
+    Roots {
+        #[command(subcommand)]
+        command: RootsCommand,
+    },
+    /// Scan a folder now (all folders if no id is given). Resumes an
+    /// interrupted scan.
+    Scan {
+        /// Root id from `roots list`.
+        root: Option<i64>,
+    },
+    /// Search file names and paths in the index.
     Search {
         query: String,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// Restrict to one root id.
+        #[arg(long)]
+        root: Option<i64>,
+        /// Also show files that are missing or on offline drives.
+        #[arg(long)]
+        all: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum RootsCommand {
+    /// Approve a folder for indexing (does not scan; run `scan` next).
+    Add { path: PathBuf },
+    /// List approved folders.
+    List,
+    /// Forget a folder and its index data. Your files are not touched.
+    Remove { root: i64 },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
-        Command::Doctor { check_database } => {
-            let report = doctor::run(check_database);
-            print!("{}", report.render());
-            if report.healthy() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Command::Search { query, limit } => search(&query, limit),
-    }
-}
-
-fn search(query: &str, limit: u32) -> ExitCode {
-    let app = MockApp::with_sample_data();
-    let mut request = SearchRequest::new(query);
-    request.mode = SearchMode::Filename;
-    request.limit = limit;
-    match app.search(&request) {
-        Ok(page) => {
-            println!("[mock data: Phase 0 placeholder, no real files were searched]");
-            for hit in &page.hits {
-                println!(
-                    "{:<14} {}",
-                    format!("{:?}", hit.match_kind),
-                    hit.display_path
-                );
-            }
-            println!(
-                "{} of {} result(s)",
-                page.hits.len(),
-                page.total.unwrap_or(0)
-            );
+    if let Command::Doctor { check_database } = cli.command {
+        let report = doctor::run(check_database);
+        print!("{}", report.render());
+        return if report.healthy() {
             ExitCode::SUCCESS
-        }
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let result = trantor_app::paths::database_path()
+        .and_then(|db| {
+            LocalApp::open_with(
+                &db,
+                LocalOptions {
+                    background_indexer: false,
+                },
+            )
+        })
+        .and_then(|app| run(&app, cli.command));
+    match result {
+        Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", e.message);
             ExitCode::from(2)
         }
     }
+}
+
+fn run(app: &LocalApp, command: Command) -> TrantorResult<ExitCode> {
+    match command {
+        Command::Doctor { .. } => unreachable!("handled in main"),
+        Command::Roots { command } => roots(app, command),
+        Command::Scan { root } => scan(app, root),
+        Command::Search {
+            query,
+            limit,
+            root,
+            all,
+        } => search(app, &query, limit, root, all),
+    }
+}
+
+fn roots(app: &LocalApp, command: RootsCommand) -> TrantorResult<ExitCode> {
+    match command {
+        RootsCommand::Add { path } => {
+            let r = app.add_root(&path)?;
+            println!("added root {}: {}", r.id, r.path.display());
+            println!("run `trantor-cli scan {}` to index it", r.id);
+        }
+        RootsCommand::List => {
+            let roots = app.roots()?;
+            if roots.is_empty() {
+                println!("no folders yet; add one with `trantor-cli roots add <path>`");
+            }
+            for r in roots {
+                println!(
+                    "{:>4}  {:<12} {}",
+                    r.id.0,
+                    format!("{:?}", r.state).to_lowercase(),
+                    r.path.display()
+                );
+            }
+        }
+        RootsCommand::Remove { root } => {
+            app.remove_root(RootId(root))?;
+            println!("removed root {root} from the index (files on disk untouched)");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn scan(app: &LocalApp, root: Option<i64>) -> TrantorResult<ExitCode> {
+    let ids: Vec<RootId> = match root {
+        Some(id) => vec![RootId(id)],
+        None => app.roots()?.into_iter().map(|r| r.id).collect(),
+    };
+    if ids.is_empty() {
+        println!("no folders to scan; add one with `trantor-cli roots add <path>`");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut failed = false;
+    for id in ids {
+        let progress = |n: u64| eprint!("\r  {n} files seen");
+        match app.scan_now(id, &CancelToken::new(), &progress) {
+            Ok(r) => {
+                eprintln!();
+                let s = &r.summary;
+                println!(
+                    "root {id}: {} files seen, {} skipped, {} unreadable, {} newly missing{}",
+                    s.discovered,
+                    s.skipped,
+                    s.failed,
+                    r.marked_missing,
+                    if r.resumed { " (resumed)" } else { "" }
+                );
+            }
+            Err(e) => {
+                eprintln!();
+                eprintln!("root {id}: {}", e.message);
+                failed = true;
+            }
+        }
+    }
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn search(
+    app: &LocalApp,
+    query: &str,
+    limit: u32,
+    root: Option<i64>,
+    all: bool,
+) -> TrantorResult<ExitCode> {
+    let mut request = SearchRequest::new(query);
+    request.mode = SearchMode::Filename;
+    request.limit = limit;
+    request.filters.include_non_present = all;
+    if let Some(r) = root {
+        request.filters.roots = vec![RootId(r)];
+    }
+    let page = app.search(&request)?;
+    for hit in &page.hits {
+        let tag = match hit.state {
+            FileState::Present => "",
+            FileState::Missing => " [missing]",
+            FileState::Offline => " [offline]",
+            FileState::Excluded => " [excluded]",
+            FileState::Unreadable => " [unreadable]",
+        };
+        println!("{}{tag}", hit.path.display());
+    }
+    println!(
+        "{} of {} result(s){}",
+        page.hits.len(),
+        page.total.unwrap_or(0),
+        if page.index_incomplete {
+            " (index incomplete: some folders are still being scanned)"
+        } else {
+            ""
+        }
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

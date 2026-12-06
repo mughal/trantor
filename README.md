@@ -33,7 +33,7 @@ Trantor is a planned Windows-first, open-source, Rust-native desktop application
 3. Assign Phase 0 from `AGENTS.md` to the first development model.
 4. After it produces the workspace, have an integration owner review and merge contracts before running agents in parallel.
 
-## Building (Phase 0)
+## Building
 
 Requires Rust 1.95 or newer.
 
@@ -56,9 +56,21 @@ Try it:
 cargo run -p trantor-cli -- --version
 cargo run -p trantor-cli -- doctor                   # offline self-checks
 cargo run -p trantor-cli -- doctor --check-database  # also creates/migrates the per-user DB
-cargo run -p trantor-cli -- search budget            # synthetic mock data only
-cargo run -p trantor-desktop                         # native window over mock data
+cargo run -p trantor-desktop                         # the app: pick folders, browse, search
+cargo run -p trantor-cli -- roots add D:\Work        # approve a folder (no scan yet)
+cargo run -p trantor-cli -- scan                     # scan all approved folders now
+cargo run -p trantor-cli -- search budget            # search file names in the index
+cargo run -p trantor-cli -- roots list               # folders and their state
+cargo run -p trantor-cli -- roots remove 1           # forget a folder (files untouched)
 ```
+
+The desktop app opens on a "Choose what to index" screen with your
+Documents, Desktop, Pictures and Downloads pre-ticked; nothing is read until
+you press **Start indexing**. After that it shows a colorful dashboard of
+file counts by type (Docs, Sheets, PDFs, Images, Videos, Others); click a
+tile to list those files with a preview pane, or type in the search box.
+Scanning runs in the background and can be paused; the footer shows what it
+is doing and how many files it has seen.
 
 The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
 (override with `TRANTOR_DATA_DIR`). The core builds without optional
@@ -69,10 +81,10 @@ capabilities via `cargo build -p trantor-app --no-default-features`.
 | Crate | Role | Status |
 |---|---|---|
 | `trantor-domain` | Shared IDs, DTOs, errors, events, port traits | Phase 0 contract |
-| `trantor-app` | Command API, mock app, capability report | Mock |
-| `trantor-storage` | SQLite setup and migrations (schema owner) | Migration framework only |
-| `trantor-cli` | `trantor-cli` binary | `--version`, `doctor`, mock `search` |
-| `trantor-desktop` | `trantor` GUI binary (egui) | Mock search window |
+| `trantor-app` | Command API (`LocalApp` over the real index, `MockApp` for UI tests), background indexer, first-run suggestions | Phase 1 |
+| `trantor-storage` | SQLite schema, repositories, filename search, browse queries (schema owner) | Phase 1 |
+| `trantor-cli` | `trantor-cli` binary | `doctor`, `roots`, `scan`, `search` |
+| `trantor-desktop` | `trantor` GUI binary (egui) | Explorer-style window: folders, file-type dashboard, list + preview, search, pause/resume |
 | `trantor-fs`, `-extract`, `-search`, `-embed`, `-integrity`, `-vision`, `-llm` | Feature crates | Stubs |
 
 See [`docs/adr/0011-phase0-contracts.md`](docs/adr/0011-phase0-contracts.md) for the contract decisions.

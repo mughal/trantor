@@ -1,0 +1,430 @@
+//! [`LocalApp`]: the real [`AppCommands`] implementation over the on-disk
+//! index, with an optional background indexer thread.
+//!
+//! Scans are durable `ScanRoot` jobs in the storage job queue, so a scan
+//! requested before the app closed runs again on the next start, and an
+//! interrupted scan resumes its open generation. Pausing cancels the scan in
+//! progress cooperatively; the job is re-queued and resumes on Resume.
+
+use crate::browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
+use crate::scan::{RootWalker, ScanProgress, ScanReport, default_walker, scan_root};
+use crate::{AppCommands, IndexHealth};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use trantor_domain::ports::{FileRepository, JobQueue, RootRepository, SearchRepository};
+use trantor_domain::{
+    CancelToken, ErrorKind, JobKind, JobRecord, NewRoot, RootId, RootState, ScanRoot, SearchPage,
+    SearchRequest, TrantorError, TrantorResult,
+};
+use trantor_storage::{ListFilter, ListOrder, Store};
+
+/// How long a leased scan job stays ours without a renewal.
+const LEASE: Duration = Duration::from_secs(120);
+const RENEW_EVERY: Duration = Duration::from_secs(30);
+/// Priority of user-requested scans.
+const SCAN_PRIORITY: i32 = 10;
+
+/// Options for [`LocalApp::open_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalOptions {
+    /// Run queued scans on a background thread (the desktop app). The CLI
+    /// leaves this off and scans in the foreground with [`LocalApp::scan_now`].
+    pub background_indexer: bool,
+}
+
+impl Default for LocalOptions {
+    fn default() -> Self {
+        Self {
+            background_indexer: true,
+        }
+    }
+}
+
+struct Current {
+    root_id: RootId,
+    cancel: CancelToken,
+}
+
+struct Shared {
+    store: Store,
+    walker: Box<dyn RootWalker>,
+    paused: AtomicBool,
+    shutdown: AtomicBool,
+    current: Mutex<Option<Current>>,
+    progress: Mutex<Arc<ScanProgress>>,
+    last_error: Mutex<Option<String>>,
+    wake_lock: Mutex<()>,
+    wake: Condvar,
+    owner: String,
+}
+
+impl Shared {
+    fn notify(&self) {
+        let _guard = self.wake_lock.lock();
+        self.wake.notify_all();
+    }
+
+    fn sleep(&self, d: Duration) {
+        if let Ok(guard) = self.wake_lock.lock() {
+            let _ = self.wake.wait_timeout(guard, d);
+        }
+    }
+
+    fn cancel_current(&self, root: Option<RootId>) {
+        if let Ok(cur) = self.current.lock()
+            && let Some(c) = cur.as_ref()
+            && root.is_none_or(|r| r == c.root_id)
+        {
+            c.cancel.cancel();
+        }
+    }
+}
+
+/// Application commands over the real index.
+pub struct LocalApp {
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for LocalApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalApp")
+            .field("store", &self.shared.store)
+            .field("walker", &self.shared.walker.name())
+            .field("background", &self.worker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalApp {
+    /// Open the index at the per-user database path with a background indexer.
+    pub fn open_default() -> TrantorResult<Self> {
+        Self::open_with(&crate::paths::database_path()?, LocalOptions::default())
+    }
+
+    pub fn open_with(db: &Path, options: LocalOptions) -> TrantorResult<Self> {
+        let denied = db.parent().map(Path::to_path_buf).into_iter().collect();
+        Self::with_store(Store::open(db)?, default_walker(denied), options)
+    }
+
+    /// Build over an already open store and a chosen walker (tests).
+    pub fn with_store(
+        store: Store,
+        walker: Box<dyn RootWalker>,
+        options: LocalOptions,
+    ) -> TrantorResult<Self> {
+        let shared = Arc::new(Shared {
+            store,
+            walker,
+            paused: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            current: Mutex::new(None),
+            progress: Mutex::new(Arc::new(ScanProgress::default())),
+            last_error: Mutex::new(None),
+            wake_lock: Mutex::new(()),
+            wake: Condvar::new(),
+            owner: format!("trantor-{}", std::process::id()),
+        });
+        let worker = if options.background_indexer {
+            recover_interrupted(&shared.store)?;
+            let s = Arc::clone(&shared);
+            Some(
+                std::thread::Builder::new()
+                    .name("trantor-indexer".into())
+                    .spawn(move || worker_loop(&s))
+                    .map_err(|e| TrantorError::internal(format!("start indexer: {e}")))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self { shared, worker })
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &Store {
+        &self.shared.store
+    }
+
+    /// Name of the filesystem walker in use (shown by `doctor` and the UI).
+    #[must_use]
+    pub fn walker_name(&self) -> &'static str {
+        self.shared.walker.name()
+    }
+
+    /// Scan one root in the calling thread (CLI). `progress` sees each batch.
+    pub fn scan_now(
+        &self,
+        root: RootId,
+        cancel: &CancelToken,
+        on_batch: &(dyn Fn(u64) + Sync),
+    ) -> TrantorResult<ScanReport> {
+        let progress = ScanProgress::default();
+        let tick = || on_batch(progress.discovered.load(Ordering::Relaxed));
+        scan_root(
+            &self.shared.store,
+            self.shared.walker.as_ref(),
+            root,
+            cancel,
+            &progress,
+            &tick,
+        )
+    }
+
+    /// Last background indexing error, if any (cleared by the next success).
+    #[must_use]
+    pub fn last_error(&self) -> Option<String> {
+        self.shared.last_error.lock().ok().and_then(|e| e.clone())
+    }
+}
+
+impl Drop for LocalApp {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.cancel_current(None);
+        self.shared.notify();
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+/// Roots left `Scanning` by a crash or a killed process get their scan
+/// queued again so it resumes.
+fn recover_interrupted(store: &Store) -> TrantorResult<()> {
+    for root in store.roots()? {
+        if root.state == RootState::Scanning {
+            store.set_root_state(root.id, RootState::Paused)?;
+            store.enqueue(&JobKind::ScanRoot { root_id: root.id }, SCAN_PRIORITY)?;
+        }
+    }
+    Ok(())
+}
+
+fn worker_loop(shared: &Shared) {
+    while !shared.shutdown.load(Ordering::Acquire) {
+        if shared.paused.load(Ordering::Acquire) {
+            shared.sleep(Duration::from_millis(500));
+            continue;
+        }
+        match shared.store.lease(&shared.owner, LEASE) {
+            Ok(Some(job)) => run_job(shared, job),
+            Ok(None) => shared.sleep(Duration::from_secs(2)),
+            Err(e) => {
+                set_error(shared, Some(e.to_string()));
+                shared.sleep(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+fn set_error(shared: &Shared, e: Option<String>) {
+    if let Ok(mut slot) = shared.last_error.lock() {
+        *slot = e;
+    }
+}
+
+fn run_job(shared: &Shared, job: JobRecord) {
+    let store = &shared.store;
+    let owner = shared.owner.as_str();
+    let JobKind::ScanRoot { root_id } = job.kind else {
+        // Content, embedding and hashing jobs arrive in later phases; never
+        // report them as succeeded.
+        let _ = store.cancel(job.id);
+        return;
+    };
+    let cancel = CancelToken::new();
+    let progress = Arc::new(ScanProgress::default());
+    if let Ok(mut p) = shared.progress.lock() {
+        *p = Arc::clone(&progress);
+    }
+    if let Ok(mut cur) = shared.current.lock() {
+        *cur = Some(Current {
+            root_id,
+            cancel: cancel.clone(),
+        });
+    }
+    // A pause between lease and registration must still stop the scan.
+    if shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire) {
+        cancel.cancel();
+    }
+    let last_renew = Mutex::new(Instant::now());
+    let renew = || {
+        if let Ok(mut t) = last_renew.lock()
+            && t.elapsed() >= RENEW_EVERY
+        {
+            *t = Instant::now();
+            if store.renew_lease(job.id, owner, LEASE).is_err() {
+                // Someone else owns the job now; stop rather than race them.
+                cancel.cancel();
+            }
+        }
+    };
+    let result = scan_root(
+        store,
+        shared.walker.as_ref(),
+        root_id,
+        &cancel,
+        &progress,
+        &renew,
+    );
+    if let Ok(mut cur) = shared.current.lock() {
+        *cur = None;
+    }
+    match result {
+        Ok(report) if report.summary.completed => {
+            set_error(shared, None);
+            let _ = store.complete(job.id, owner);
+        }
+        Ok(_) => {
+            // Paused, shut down or removed: queue a rerun (resumes the open
+            // generation), unless the root is gone.
+            if store.root(root_id).is_ok() {
+                let _ = store.enqueue(&job.kind, SCAN_PRIORITY);
+            }
+            let _ = store.complete(job.id, owner);
+        }
+        Err(e) if e.kind == ErrorKind::NotFound => {
+            let _ = store.complete(job.id, owner);
+        }
+        Err(e) => {
+            set_error(shared, Some(e.to_string()));
+            let _ = store.fail(job.id, owner, &e);
+        }
+    }
+}
+
+impl AppCommands for LocalApp {
+    fn search(&self, request: &SearchRequest) -> TrantorResult<SearchPage> {
+        self.shared.store.find(request, &CancelToken::new())
+    }
+
+    fn roots(&self) -> TrantorResult<Vec<ScanRoot>> {
+        self.shared.store.roots()
+    }
+
+    fn add_root(&self, path: &Path) -> TrantorResult<ScanRoot> {
+        let path = std::path::absolute(path)?;
+        if !path.is_dir() {
+            return Err(TrantorError::new(
+                ErrorKind::NotFound,
+                format!("{} is not a folder", path.display()),
+            ));
+        }
+        let (kind, volume) = trantor_fs::inspect_root(&path)?;
+        let mut root = NewRoot::new(path);
+        root.kind = kind;
+        root.volume = volume;
+        self.shared.store.add_root(root)
+    }
+
+    fn remove_root(&self, id: RootId) -> TrantorResult<()> {
+        self.shared.cancel_current(Some(id));
+        self.shared.store.forget_root(id)
+    }
+
+    fn category_counts(&self, root: Option<RootId>) -> TrantorResult<CategoryCounts> {
+        let rows = self.shared.store.extension_counts(root)?;
+        Ok(CategoryCounts::from_extension_counts(&rows))
+    }
+
+    fn list_files(&self, request: &BrowseRequest) -> TrantorResult<BrowsePage> {
+        if request.limit == 0 || request.limit > SearchRequest::MAX_LIMIT {
+            return Err(TrantorError::new(
+                ErrorKind::InvalidInput,
+                format!("limit must be 1..={}", SearchRequest::MAX_LIMIT),
+            ));
+        }
+        let mut filter = ListFilter {
+            root: request.root,
+            ..ListFilter::default()
+        };
+        match request.category {
+            None => {}
+            Some(FileCategory::Others) => {
+                filter.exclude_extensions = FileCategory::all_known_extensions();
+            }
+            Some(c) => {
+                filter.extensions = Some(c.extensions().iter().map(|e| (*e).to_owned()).collect());
+            }
+        }
+        let order = match request.order {
+            BrowseOrder::Recent => ListOrder::Recent,
+            BrowseOrder::Name => ListOrder::Name,
+            BrowseOrder::Largest => ListOrder::Largest,
+        };
+        let (files, total) =
+            self.shared
+                .store
+                .list_files(&filter, order, request.offset, request.limit)?;
+        Ok(BrowsePage { files, total })
+    }
+
+    fn index_health(&self) -> TrantorResult<IndexHealth> {
+        let store = &self.shared.store;
+        let roots = store.roots()?;
+        let cov = store.coverage(None)?;
+        let jobs = store.job_counts()?;
+        let scanning = self
+            .shared
+            .current
+            .lock()
+            .ok()
+            .and_then(|c| c.as_ref().map(|c| c.root_id));
+        let scan_discovered = self
+            .shared
+            .progress
+            .lock()
+            .map(|p| p.discovered.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let never_scanned = roots
+            .iter()
+            .filter(|r| r.last_scan_completed_at.is_none())
+            .count() as u64;
+        Ok(IndexHealth {
+            roots: u32::try_from(roots.len()).unwrap_or(u32::MAX),
+            files_known: cov.total(),
+            queued: jobs.queued + jobs.running,
+            indexed: cov.present,
+            skipped: cov.excluded,
+            failed: jobs.failed,
+            stale: cov.missing,
+            inaccessible: cov.unreadable + cov.offline,
+            unscanned_roots: never_scanned,
+            scanning,
+            scan_discovered: if scanning.is_some() {
+                scan_discovered
+            } else {
+                0
+            },
+            last_error: self.last_error(),
+        })
+    }
+
+    fn pause_indexing(&self) -> TrantorResult<()> {
+        self.shared.paused.store(true, Ordering::Release);
+        self.shared.cancel_current(None);
+        Ok(())
+    }
+
+    fn resume_indexing(&self) -> TrantorResult<()> {
+        self.shared.paused.store(false, Ordering::Release);
+        self.shared.notify();
+        Ok(())
+    }
+
+    fn is_paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
+    fn request_rescan(&self, root: RootId) -> TrantorResult<()> {
+        self.shared.store.root(root)?;
+        self.shared
+            .store
+            .enqueue(&JobKind::ScanRoot { root_id: root }, SCAN_PRIORITY)?;
+        self.shared.notify();
+        Ok(())
+    }
+}

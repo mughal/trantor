@@ -1,100 +1,393 @@
 //! GUI-independent view model. All behaviour lives here so it can be tested
 //! without opening a window; the egui layer only renders and forwards input.
 
-use trantor_app::{AppCommands, IndexHealth};
-use trantor_domain::{SearchHit, SearchMode, SearchRequest};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use trantor_app::{
+    AppCommands, BrowseOrder, BrowseRequest, CategoryCounts, FileCategory, IndexHealth,
+    suggested_folders,
+};
+use trantor_domain::{
+    FileId, FileRecord, FileState, MatchKind, RootId, ScanRoot, SearchHit, SearchMode,
+    SearchRequest, Timestamp,
+};
+
+/// Rows shown per listing page.
+pub const PAGE_SIZE: u32 = 200;
+
+/// How long a footer confirmation stays visible.
+const NOTICE_FOR: Duration = Duration::from_secs(6);
+
+/// What the main pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// First run: choose folders, then "Start indexing".
+    Setup,
+    /// Colorful file-type tiles plus recent files.
+    Dashboard,
+    /// All files of one type.
+    Category(FileCategory),
+    /// Results of the search box.
+    Search,
+}
+
+/// One row of a file listing, from either a search hit or a browse result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListItem {
+    pub file_id: FileId,
+    pub root_id: RootId,
+    pub name: String,
+    /// Folder part of the path relative to its root ("" at the root).
+    pub folder: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub modified_at: Option<Timestamp>,
+    pub state: FileState,
+    pub category: FileCategory,
+    pub extension: Option<String>,
+    pub match_kind: Option<MatchKind>,
+}
+
+fn split_rel(rel: &str) -> (String, String) {
+    match rel.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+        None => (String::new(), rel.to_owned()),
+    }
+}
+
+fn ext_of(name: &str) -> Option<String> {
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, e)| e.to_lowercase())
+}
+
+impl ListItem {
+    fn from_record(f: FileRecord, roots: &[ScanRoot]) -> Self {
+        let rel = relative_to_root(&f.path, f.root_id, roots).unwrap_or(f.display_path.clone());
+        let (folder, name) = split_rel(&rel);
+        Self {
+            file_id: f.id,
+            root_id: f.root_id,
+            category: FileCategory::of_extension(f.extension.as_deref()),
+            extension: f.extension,
+            name,
+            folder,
+            path: f.path,
+            size_bytes: f.size_bytes,
+            modified_at: f.modified_at,
+            state: f.state,
+            match_kind: None,
+        }
+    }
+
+    fn from_hit(h: SearchHit, roots: &[ScanRoot]) -> Self {
+        let rel = relative_to_root(&h.path, h.root_id, roots).unwrap_or(h.display_path.clone());
+        let (folder, _) = split_rel(&rel);
+        let extension = ext_of(&h.file_name);
+        Self {
+            file_id: h.file_id,
+            root_id: h.root_id,
+            category: FileCategory::of_extension(extension.as_deref()),
+            extension,
+            name: h.file_name,
+            folder,
+            path: h.path,
+            size_bytes: h.size_bytes,
+            modified_at: h.modified_at,
+            state: h.state,
+            match_kind: Some(h.match_kind),
+        }
+    }
+}
+
+fn relative_to_root(path: &std::path::Path, root: RootId, roots: &[ScanRoot]) -> Option<String> {
+    let r = roots.iter().find(|r| r.id == root)?;
+    let rel = path.strip_prefix(&r.path).ok()?;
+    Some(
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+/// A folder offered on the setup screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupChoice {
+    pub label: String,
+    pub path: PathBuf,
+    pub checked: bool,
+}
 
 #[derive(Debug)]
 pub struct DesktopState<A: AppCommands> {
     app: A,
+    pub view: View,
+    /// Folder selected in the navigation pane; `None` = all folders.
+    pub root_filter: Option<RootId>,
     pub query: String,
-    pub results: Vec<SearchHit>,
+    pub items: Vec<ListItem>,
+    pub total: u64,
+    pub order: BrowseOrder,
     pub selected: Option<usize>,
-    pub status_line: String,
-    pub error: Option<String>,
+    /// Most recently modified files for the dashboard.
+    pub recent: Vec<ListItem>,
+    pub counts: CategoryCounts,
+    pub roots: Vec<ScanRoot>,
     pub health: IndexHealth,
+    pub index_incomplete: bool,
+    pub error: Option<String>,
+    /// Short confirmation shown in the footer ("Added Documents").
+    notice: Option<(String, Instant)>,
+    pub setup: Vec<SetupChoice>,
+    /// Text box for typing a folder path.
+    pub folder_input: String,
 }
 
 impl<A: AppCommands> DesktopState<A> {
     pub fn new(app: A) -> Self {
+        Self::with_suggestions(
+            app,
+            suggested_folders()
+                .into_iter()
+                .map(|s| SetupChoice {
+                    label: s.label.to_owned(),
+                    path: s.path,
+                    checked: true,
+                })
+                .collect(),
+        )
+    }
+
+    /// Like [`Self::new`] with explicit first-run suggestions (tests).
+    pub fn with_suggestions(app: A, setup: Vec<SetupChoice>) -> Self {
         let mut s = Self {
             app,
+            view: View::Dashboard,
+            root_filter: None,
             query: String::new(),
-            results: Vec::new(),
+            items: Vec::new(),
+            total: 0,
+            order: BrowseOrder::Recent,
             selected: None,
-            status_line: String::new(),
-            error: None,
+            recent: Vec::new(),
+            counts: CategoryCounts::default(),
+            roots: Vec::new(),
             health: IndexHealth::default(),
+            index_incomplete: false,
+            error: None,
+            notice: None,
+            setup,
+            folder_input: String::new(),
         };
-        s.refresh_health();
+        s.refresh();
+        if s.roots.is_empty() {
+            s.view = View::Setup;
+        }
         s
+    }
+
+    /// Show a short confirmation in the footer for a few seconds.
+    pub fn set_notice(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now()));
     }
 
     pub fn app(&self) -> &A {
         &self.app
     }
 
-    pub fn refresh_health(&mut self) {
-        match self.app.index_health() {
-            Ok(h) => self.health = h,
-            Err(e) => self.error = Some(e.to_string()),
+    fn report<T>(&mut self, r: trantor_domain::TrantorResult<T>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.error = Some(e.message);
+                None
+            }
         }
     }
 
-    /// Run the current query. An empty query clears results without error.
-    pub fn run_search(&mut self) {
-        self.error = None;
-        if self.query.trim().is_empty() {
-            self.results.clear();
-            self.selected = None;
-            self.status_line.clear();
-            return;
+    /// Reload roots, health and counts. Reloads the open listing when the
+    /// number of known files changed (indexing in progress), keeping the
+    /// selected file selected.
+    pub fn refresh(&mut self) {
+        let before = self.health.files_known;
+        if let Some(r) = self.report(self.app.roots()) {
+            self.roots = r;
         }
+        if self
+            .root_filter
+            .is_some_and(|id| !self.roots.iter().any(|r| r.id == id))
+        {
+            self.root_filter = None;
+        }
+        if let Some(h) = self.report(self.app.index_health()) {
+            self.health = h;
+        }
+        if let Some(c) = self.report(self.app.category_counts(self.root_filter)) {
+            self.counts = c;
+        }
+        if self.health.files_known != before || self.recent.is_empty() {
+            self.reload();
+        }
+    }
+
+    /// Re-run whatever the main pane shows.
+    pub fn reload(&mut self) {
+        let keep = self.selected_item().map(|i| i.file_id);
+        match self.view {
+            View::Setup => {}
+            View::Dashboard => self.load_recent(),
+            View::Category(c) => self.load_category(c),
+            View::Search => self.load_search(),
+        }
+        self.selected = keep
+            .and_then(|id| self.items.iter().position(|i| i.file_id == id))
+            .or(self.selected.filter(|i| *i < self.items.len()));
+    }
+
+    fn load_recent(&mut self) {
+        let req = BrowseRequest {
+            root: self.root_filter,
+            limit: 12,
+            ..BrowseRequest::default()
+        };
+        if let Some(page) = self.report(self.app.list_files(&req)) {
+            self.recent = page
+                .files
+                .into_iter()
+                .map(|f| ListItem::from_record(f, &self.roots))
+                .collect();
+        }
+    }
+
+    fn load_category(&mut self, c: FileCategory) {
+        let req = BrowseRequest {
+            root: self.root_filter,
+            category: Some(c),
+            order: self.order,
+            offset: 0,
+            limit: PAGE_SIZE,
+        };
+        if let Some(page) = self.report(self.app.list_files(&req)) {
+            self.total = page.total;
+            self.items = page
+                .files
+                .into_iter()
+                .map(|f| ListItem::from_record(f, &self.roots))
+                .collect();
+            self.index_incomplete = self.health.scanning.is_some();
+        }
+    }
+
+    fn load_search(&mut self) {
         let mut req = SearchRequest::new(self.query.clone());
         req.mode = SearchMode::Filename;
+        req.limit = PAGE_SIZE;
+        if let Some(r) = self.root_filter {
+            req.filters.roots = vec![r];
+        }
         match self.app.search(&req) {
             Ok(page) => {
-                self.status_line = format!(
-                    "{} result(s){}",
-                    page.total.unwrap_or(page.hits.len() as u64),
-                    if page.index_incomplete {
-                        " (index incomplete)"
-                    } else {
-                        ""
-                    }
-                );
-                self.results = page.hits;
-                self.selected = (!self.results.is_empty()).then_some(0);
+                self.total = page.total.unwrap_or(page.hits.len() as u64);
+                self.index_incomplete = page.index_incomplete;
+                self.items = page
+                    .hits
+                    .into_iter()
+                    .map(|h| ListItem::from_hit(h, &self.roots))
+                    .collect();
             }
             Err(e) => {
-                self.results.clear();
-                self.selected = None;
-                self.error = Some(e.to_string());
+                self.items.clear();
+                self.total = 0;
+                self.error = Some(e.message);
             }
         }
+    }
+
+    /// The search box changed: search, or go back home when it is empty.
+    pub fn run_search(&mut self) {
+        self.error = None;
+        self.selected = None;
+        if self.query.trim().is_empty() {
+            if self.view == View::Search {
+                self.show_dashboard();
+            }
+            return;
+        }
+        self.view = View::Search;
+        self.load_search();
+        self.selected = (!self.items.is_empty()).then_some(0);
+    }
+
+    pub fn show_dashboard(&mut self) {
+        self.view = if self.roots.is_empty() {
+            View::Setup
+        } else {
+            View::Dashboard
+        };
+        self.items.clear();
+        self.selected = None;
+        self.load_recent();
+    }
+
+    pub fn show_category(&mut self, c: FileCategory) {
+        self.query.clear();
+        self.view = View::Category(c);
+        self.selected = None;
+        self.load_category(c);
+        self.selected = (!self.items.is_empty()).then_some(0);
+    }
+
+    /// Select a folder in the navigation pane (`None` = all folders).
+    pub fn select_root(&mut self, root: Option<RootId>) {
+        self.root_filter = root;
+        if let Some(c) = self.report(self.app.category_counts(root)) {
+            self.counts = c;
+        }
+        if self.view == View::Setup {
+            self.view = View::Dashboard;
+        }
+        self.selected = None;
+        self.reload();
+        if self.view == View::Dashboard {
+            self.load_recent();
+        }
+    }
+
+    pub fn set_order(&mut self, order: BrowseOrder) {
+        self.order = order;
+        self.reload();
+    }
+
+    #[must_use]
+    pub fn selected_item(&self) -> Option<&ListItem> {
+        self.selected.and_then(|i| self.items.get(i))
     }
 
     pub fn select_next(&mut self) {
-        if self.results.is_empty() {
+        if self.items.is_empty() {
             return;
         }
         self.selected = Some(
             self.selected
-                .map_or(0, |i| (i + 1).min(self.results.len() - 1)),
+                .map_or(0, |i| (i + 1).min(self.items.len() - 1)),
         );
     }
 
     pub fn select_prev(&mut self) {
-        if self.results.is_empty() {
+        if self.items.is_empty() {
             return;
         }
         self.selected = Some(self.selected.map_or(0, |i| i.saturating_sub(1)));
     }
 
-    /// Esc: clear the query and results.
+    /// Esc: clear the search and go home.
     pub fn cancel(&mut self) {
         self.query.clear();
-        self.run_search();
+        self.error = None;
+        if self.view != View::Setup {
+            self.show_dashboard();
+        }
     }
 
     pub fn toggle_pause(&mut self) {
@@ -103,8 +396,133 @@ impl<A: AppCommands> DesktopState<A> {
         } else {
             self.app.pause_indexing()
         };
-        if let Err(e) = r {
-            self.error = Some(e.to_string());
+        self.report(r);
+    }
+
+    /// Add one folder and start scanning it.
+    pub fn add_folder(&mut self, path: PathBuf) -> bool {
+        self.error = None;
+        let Some(root) = self.report(self.app.add_root(&path)) else {
+            return false;
+        };
+        self.report(self.app.request_rescan(root.id));
+        self.set_notice(format!(
+            "Added {} and started indexing it",
+            root.display_name
+        ));
+        self.refresh();
+        if self.view == View::Setup {
+            self.show_dashboard();
+        }
+        true
+    }
+
+    /// Add the folder typed into [`Self::folder_input`].
+    pub fn add_typed_folder(&mut self) {
+        let typed = self.folder_input.trim().trim_matches('"').to_owned();
+        if typed.is_empty() {
+            return;
+        }
+        if self.view == View::Setup {
+            // On the setup screen a typed folder joins the ticked list.
+            self.setup.push(SetupChoice {
+                label: PathBuf::from(&typed)
+                    .file_name()
+                    .map_or_else(|| typed.clone(), |n| n.to_string_lossy().into_owned()),
+                path: PathBuf::from(&typed),
+                checked: true,
+            });
+            self.folder_input.clear();
+        } else if self.add_folder(PathBuf::from(typed)) {
+            self.folder_input.clear();
+        }
+    }
+
+    /// "Start indexing" on the setup screen: add every ticked folder and
+    /// queue its scan. Nothing is added or scanned before this (ADR-0007).
+    pub fn start_indexing(&mut self) {
+        self.error = None;
+        let mut problems = Vec::new();
+        let mut added = 0;
+        for choice in self.setup.iter().filter(|c| c.checked) {
+            match self.app.add_root(&choice.path) {
+                Ok(root) => {
+                    added += 1;
+                    if let Err(e) = self.app.request_rescan(root.id) {
+                        problems.push(format!("{}: {}", choice.label, e.message));
+                    }
+                }
+                Err(e) => problems.push(format!("{}: {}", choice.label, e.message)),
+            }
+        }
+        if !problems.is_empty() {
+            self.error = Some(problems.join("; "));
+        }
+        if added > 0 {
+            self.set_notice(format!("Indexing {added} folder(s)"));
+        }
+        self.refresh();
+        if !self.roots.is_empty() {
+            self.show_dashboard();
+        }
+    }
+
+    pub fn rescan(&mut self, root: RootId) {
+        if self.report(self.app.request_rescan(root)).is_some() {
+            self.set_notice("Rescan queued");
+        }
+        self.refresh();
+    }
+
+    /// Forget a folder's index data (files on disk are untouched).
+    pub fn remove_root(&mut self, root: RootId) {
+        if self.report(self.app.remove_root(root)).is_some() {
+            self.set_notice("Folder removed from the index; your files were not touched");
+        }
+        if self.root_filter == Some(root) {
+            self.root_filter = None;
+        }
+        self.items.clear();
+        self.selected = None;
+        self.refresh();
+        self.reload();
+        if self.roots.is_empty() {
+            self.view = View::Setup;
+        }
+    }
+
+    /// Footer text on the left.
+    #[must_use]
+    pub fn status_text(&self) -> String {
+        if let Some(e) = &self.health.last_error {
+            return format!("Indexing problem: {e}");
+        }
+        if self.app.is_paused() {
+            return "Indexing paused".into();
+        }
+        if let Some(id) = self.health.scanning {
+            let name = self
+                .roots
+                .iter()
+                .find(|r| r.id == id)
+                .map_or("a folder", |r| r.display_name.as_str());
+            return format!(
+                "Indexing {name}: {} files seen so far",
+                self.health.scan_discovered
+            );
+        }
+        if self.health.queued > 0 {
+            return format!("{} folder scan(s) waiting", self.health.queued);
+        }
+        if let Some((n, at)) = &self.notice
+            && at.elapsed() < NOTICE_FOR
+        {
+            return n.clone();
+        }
+        if self.roots.is_empty() {
+            "Choose folders to index".into()
+        } else {
+            "Index up to date".into()
         }
     }
 }
@@ -114,12 +532,25 @@ mod tests {
     use super::*;
     use trantor_app::MockApp;
 
+    fn state() -> DesktopState<MockApp> {
+        DesktopState::with_suggestions(MockApp::with_sample_data(), Vec::new())
+    }
+
+    #[test]
+    fn opens_on_dashboard_with_counts_when_roots_exist() {
+        let s = state();
+        assert_eq!(s.view, View::Dashboard);
+        assert_eq!(s.counts.sheets, 2, "the missing 2019 budget is not counted");
+        assert!(!s.recent.is_empty());
+    }
+
     #[test]
     fn search_selects_first_result_and_keyboard_moves() {
-        let mut s = DesktopState::new(MockApp::with_sample_data());
+        let mut s = state();
         s.query = "budget".into();
         s.run_search();
-        assert_eq!(s.results.len(), 2);
+        assert_eq!(s.view, View::Search);
+        assert_eq!(s.items.len(), 2);
         assert_eq!(s.selected, Some(0));
         s.select_next();
         s.select_next();
@@ -127,32 +558,44 @@ mod tests {
         s.select_prev();
         s.select_prev();
         assert_eq!(s.selected, Some(0), "clamped at start");
-        assert!(s.status_line.contains("index incomplete"));
+        assert_eq!(s.items[0].folder, "finance");
     }
 
     #[test]
-    fn empty_query_clears_without_error() {
-        let mut s = DesktopState::new(MockApp::with_sample_data());
+    fn clearing_search_returns_home() {
+        let mut s = state();
         s.query = "budget".into();
         s.run_search();
         s.cancel();
-        assert!(s.results.is_empty());
+        assert_eq!(s.view, View::Dashboard);
+        assert!(s.items.is_empty());
         assert!(s.error.is_none());
-        assert_eq!(s.selected, None);
+    }
+
+    #[test]
+    fn category_click_lists_its_files() {
+        let mut s = state();
+        s.show_category(FileCategory::Images);
+        assert_eq!(s.view, View::Category(FileCategory::Images));
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items[0].name, "site_visit_001.jpg");
+        assert_eq!(s.selected, Some(0));
     }
 
     #[test]
     fn toggle_pause_round_trips() {
-        let mut s = DesktopState::new(MockApp::with_sample_data());
+        let mut s = state();
         s.toggle_pause();
         assert!(s.app().is_paused());
+        assert_eq!(s.status_text(), "Indexing paused");
         s.toggle_pause();
         assert!(!s.app().is_paused());
     }
 
     #[test]
-    fn health_is_loaded_on_start() {
-        let s = DesktopState::new(MockApp::with_sample_data());
-        assert!(s.health.files_known > 0);
+    fn mock_cannot_add_folders_and_says_so() {
+        let mut s = state();
+        assert!(!s.add_folder(PathBuf::from("/tmp")));
+        assert!(s.error.is_some());
     }
 }

@@ -5,6 +5,28 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — Phase 1 app and filename search
+- `trantor-app`: `LocalApp`, the real `AppCommands` over the on-disk index,
+  with a background indexer that runs durable `ScanRoot` jobs, resumes
+  interrupted scans after restart, and pauses/resumes cooperatively.
+  Unreachable folders go offline without marking files missing. Trantor's
+  own data directory is never indexed. `AppCommands` gains `add_root`,
+  `remove_root`, `category_counts` and `list_files`; `IndexHealth` gains
+  scan progress, unscanned-root count and last error.
+- First-run folder suggestions (Documents, Desktop, Pictures, Downloads via
+  Known Folders), pre-ticked, nothing indexed before "Start indexing"
+  (ADR-0007).
+- Scans run through `trantor_fs::Scanner` (resumable `walk_session`) behind
+  a `RootWalker` seam; add-root records kind and volume via `inspect_root`.
+- `trantor-storage`: query-less browse queries (`extension_counts`,
+  `list_files`) with the same visibility rules as search. No schema change.
+- `trantor-desktop`: Explorer-style window (opens centred): navigation with
+  folders and file types, colorful file-type dashboard, file list with
+  preview pane (image thumbnails, open / show in folder / copy path),
+  filename search, pause/resume, index health, footer with files seen.
+- `trantor-cli`: `roots add|list|remove`, `scan [ROOT]`, and `search`
+  against the real index (the mock search is gone).
+
 ### Added — Phase 1 folder scanner
 - `trantor-fs`: `Scanner` implements `FileEnumerator` with a deterministic,
   depth-first walk (children sorted by name), batched `DiscoverySink` writes

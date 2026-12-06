@@ -28,18 +28,80 @@ fn doctor_with_database_succeeds_in_temp_dir() {
     assert!(dir.path().join("trantor.sqlite3").exists());
 }
 
+fn cli_in(data: &std::path::Path) -> Command {
+    let mut c = cli();
+    c.env("TRANTOR_DATA_DIR", data);
+    c
+}
+
+fn run_ok(data: &std::path::Path, args: &[&str]) -> String {
+    let out = cli_in(data).args(args).output().expect("run");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{args:?}: {stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
 #[test]
-fn search_is_labelled_as_mock() {
-    let out = cli().args(["search", "budget"]).output().expect("run");
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("mock data"), "{stdout}");
-    assert!(stdout.contains("budget_final2.xlsx"), "{stdout}");
+fn add_scan_search_list_remove() {
+    let data = tempfile::tempdir().expect("data");
+    let files = tempfile::tempdir().expect("files");
+    std::fs::create_dir_all(files.path().join("finance")).expect("mkdir");
+    std::fs::write(files.path().join("finance/budget_final2.xlsx"), b"x").expect("write");
+    std::fs::write(files.path().join("notes.txt"), b"x").expect("write");
+    let root = files.path().to_str().expect("utf8");
+
+    let out = run_ok(data.path(), &["roots", "add", root]);
+    assert!(out.contains("added root 1"), "{out}");
+    let out = run_ok(data.path(), &["search", "budget"]);
+    assert!(out.contains("0 of 0"), "not scanned yet: {out}");
+    assert!(out.contains("index incomplete"), "{out}");
+
+    let out = run_ok(data.path(), &["scan"]);
+    assert!(out.contains("2 files seen"), "{out}");
+    let out = run_ok(data.path(), &["search", "budget"]);
+    assert!(out.contains("budget_final2.xlsx"), "{out}");
+    assert!(out.contains("1 of 1"), "{out}");
+
+    let out = run_ok(data.path(), &["roots", "list"]);
+    assert!(out.contains("idle"), "{out}");
+    run_ok(data.path(), &["roots", "remove", "1"]);
+    let out = run_ok(data.path(), &["roots", "list"]);
+    assert!(out.contains("no folders yet"), "{out}");
+    assert!(files.path().join("notes.txt").exists());
+}
+
+#[test]
+fn overlapping_root_is_refused() {
+    let data = tempfile::tempdir().expect("data");
+    let files = tempfile::tempdir().expect("files");
+    std::fs::create_dir_all(files.path().join("inner")).expect("mkdir");
+    run_ok(
+        data.path(),
+        &["roots", "add", files.path().to_str().expect("utf8")],
+    );
+    let out = cli_in(data.path())
+        .args([
+            "roots",
+            "add",
+            files.path().join("inner").to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("overlap"));
 }
 
 #[test]
 fn empty_search_fails_cleanly() {
-    let out = cli().args(["search", "  "]).output().expect("run");
+    let data = tempfile::tempdir().expect("data");
+    let out = cli_in(data.path())
+        .args(["search", "  "])
+        .output()
+        .expect("run");
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("query is empty"));
 }

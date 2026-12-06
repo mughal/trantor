@@ -1,0 +1,266 @@
+//! End-to-end tests of `LocalApp` over a synthetic folder tree.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+use trantor_app::{AppCommands, BrowseOrder, BrowseRequest, FileCategory, LocalApp, LocalOptions};
+use trantor_domain::{CancelToken, FileState, MatchKind, RootState, SearchRequest};
+
+fn write(root: &Path, rel: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, b"synthetic").expect("write");
+}
+
+fn tree() -> tempfile::TempDir {
+    let d = tempfile::tempdir().expect("tempdir");
+    for rel in [
+        "finance/budget_final2.xlsx",
+        "finance/budget_final.xlsx",
+        "reports/pump_station.pdf",
+        "notes/meeting.docx",
+        "photos/site_visit_001.jpg",
+        "videos/walkthrough.mp4",
+        "misc/archive.zip",
+        "node_modules/pkg/index.js",
+        "vault.kdbx",
+    ] {
+        write(d.path(), rel);
+    }
+    d
+}
+
+fn app(data: &Path, background: bool) -> LocalApp {
+    LocalApp::open_with(
+        &data.join("trantor.sqlite3"),
+        LocalOptions {
+            background_indexer: background,
+        },
+    )
+    .expect("open")
+}
+
+#[test]
+fn add_scan_search_and_browse() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("add");
+    assert_eq!(root.state, RootState::NotScanned);
+    assert!(
+        app.search(&SearchRequest::new("budget"))
+            .expect("search")
+            .hits
+            .is_empty()
+    );
+
+    let report = app
+        .scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    assert!(report.summary.completed);
+    assert_eq!(
+        report.summary.discovered, 7,
+        "node_modules and vault skipped"
+    );
+
+    let page = app
+        .search(&SearchRequest::new("budget_final2"))
+        .expect("search");
+    assert_eq!(page.hits[0].file_name, "budget_final2.xlsx");
+    assert_eq!(page.hits[0].match_kind, MatchKind::ExactFilename);
+    assert!(!page.index_incomplete);
+    assert!(
+        app.search(&SearchRequest::new("index.js"))
+            .expect("s")
+            .hits
+            .is_empty()
+    );
+
+    let c = app.category_counts(None).expect("counts");
+    assert_eq!(
+        (c.docs, c.sheets, c.pdfs, c.images, c.videos, c.others),
+        (1, 2, 1, 1, 1, 1)
+    );
+
+    let others = app
+        .list_files(&BrowseRequest {
+            category: Some(FileCategory::Others),
+            order: BrowseOrder::Name,
+            ..BrowseRequest::default()
+        })
+        .expect("list");
+    assert_eq!(others.total, 1);
+    assert_eq!(others.files[0].file_name(), "archive.zip");
+
+    let h = app.index_health().expect("health");
+    assert_eq!(h.files_known, 7);
+    assert_eq!(h.unscanned_roots, 0);
+}
+
+#[test]
+fn deleted_file_becomes_missing_after_rescan() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("add");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    std::fs::remove_file(files.path().join("reports/pump_station.pdf")).expect("rm");
+    let r = app
+        .scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("rescan");
+    assert_eq!(r.marked_missing, 1);
+    assert!(
+        app.search(&SearchRequest::new("pump"))
+            .expect("s")
+            .hits
+            .is_empty()
+    );
+    let mut req = SearchRequest::new("pump");
+    req.filters.include_non_present = true;
+    assert_eq!(
+        app.search(&req).expect("s").hits[0].state,
+        FileState::Missing
+    );
+}
+
+#[test]
+fn unreachable_root_goes_offline_without_marking_missing() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    let moved = tempfile::tempdir().expect("moved");
+    let root_path = moved.path().join("drive");
+    std::fs::rename(files.path(), &root_path).expect("move");
+    let root = app.add_root(&root_path).expect("add");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    std::fs::rename(&root_path, moved.path().join("unplugged")).expect("unplug");
+    let err = app
+        .scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect_err("offline");
+    assert_eq!(err.kind, trantor_domain::ErrorKind::Offline);
+    assert_eq!(app.roots().expect("roots")[0].state, RootState::Offline);
+    assert_eq!(
+        trantor_domain::ports::FileRepository::coverage(app.store(), None)
+            .expect("cov")
+            .missing,
+        0
+    );
+}
+
+#[test]
+fn cancelled_scan_stays_open_and_resumes() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("add");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let r = app.scan_now(root.id, &cancel, &|_| {}).expect("scan");
+    assert!(!r.summary.completed);
+    assert_eq!(app.roots().expect("roots")[0].state, RootState::Idle);
+    assert!(
+        app.search(&SearchRequest::new("budget"))
+            .expect("s")
+            .index_incomplete
+    );
+    let r2 = app
+        .scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("resume");
+    assert!(r2.resumed && r2.summary.completed);
+    assert_eq!(r2.generation, r.generation);
+}
+
+#[test]
+fn overlapping_and_non_folder_roots_are_refused() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    app.add_root(files.path()).expect("add");
+    assert!(app.add_root(&files.path().join("finance")).is_err());
+    assert!(
+        app.add_root(&files.path().join("finance/budget_final.xlsx"))
+            .is_err()
+    );
+    assert!(app.add_root(&files.path().join("nope")).is_err());
+}
+
+fn wait_for(app: &LocalApp, what: impl Fn(&LocalApp) -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if what(app) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn background_indexer_scans_requested_roots_and_respects_pause() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), true);
+    app.pause_indexing().expect("pause");
+    let root = app.add_root(files.path()).expect("add");
+    app.request_rescan(root.id).expect("rescan");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        app.index_health().expect("h").files_known,
+        0,
+        "paused: nothing scanned"
+    );
+    assert_eq!(app.index_health().expect("h").queued, 1);
+    app.resume_indexing().expect("resume");
+    assert!(wait_for(&app, |a| {
+        a.index_health()
+            .is_ok_and(|h| h.files_known == 7 && h.queued == 0 && h.scanning.is_none())
+    }));
+    assert!(app.index_health().expect("h").is_complete());
+}
+
+#[test]
+fn queued_scan_survives_restart() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    {
+        let app = app(data.path(), false);
+        let root = app.add_root(files.path()).expect("add");
+        app.request_rescan(root.id).expect("queue");
+    }
+    let app = app(data.path(), true);
+    assert!(wait_for(&app, |a| {
+        a.index_health()
+            .is_ok_and(|h| h.files_known == 7 && h.queued == 0)
+    }));
+}
+
+#[test]
+fn removing_a_root_forgets_its_files_only() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("add");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    app.remove_root(root.id).expect("remove");
+    assert!(app.roots().expect("roots").is_empty());
+    assert_eq!(app.index_health().expect("h").files_known, 0);
+    assert!(files.path().join("finance/budget_final.xlsx").exists());
+}
+
+#[test]
+fn own_data_directory_is_never_indexed() {
+    let files = tree();
+    let data = files.path().join("TrantorData");
+    let app = app(&data, false);
+    let root = app.add_root(files.path()).expect("add");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    assert!(
+        app.search(&SearchRequest::new("sqlite3"))
+            .expect("s")
+            .hits
+            .is_empty()
+    );
+}

@@ -5,7 +5,9 @@
 //! `mode_used = Filename` and `index_incomplete = true`, so nothing downstream
 //! mistakes it for real content or semantic search.
 
+use crate::browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
 use crate::{AppCommands, IndexHealth};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::macros::datetime;
 use trantor_domain::{
@@ -99,6 +101,14 @@ fn score(file: &FileRecord, needle: &str) -> Option<(MatchKind, f32)> {
     }
 }
 
+impl MockApp {
+    fn visible(&self, root: Option<RootId>) -> impl Iterator<Item = &FileRecord> {
+        self.files
+            .iter()
+            .filter(move |f| root.is_none_or(|r| r == f.root_id) && f.state == FileState::Present)
+    }
+}
+
 impl AppCommands for MockApp {
     fn search(&self, request: &SearchRequest) -> TrantorResult<SearchPage> {
         request.validate()?;
@@ -159,6 +169,56 @@ impl AppCommands for MockApp {
         Ok(self.roots.clone())
     }
 
+    fn add_root(&self, _path: &Path) -> TrantorResult<ScanRoot> {
+        Err(TrantorError::unsupported(
+            "the demo data set cannot add folders",
+        ))
+    }
+
+    fn remove_root(&self, _id: RootId) -> TrantorResult<()> {
+        Err(TrantorError::unsupported(
+            "the demo data set cannot remove folders",
+        ))
+    }
+
+    fn category_counts(&self, root: Option<RootId>) -> TrantorResult<CategoryCounts> {
+        let mut c = CategoryCounts::default();
+        for f in self.visible(root) {
+            c.add(FileCategory::of_extension(f.extension.as_deref()), 1);
+        }
+        Ok(c)
+    }
+
+    fn list_files(&self, request: &BrowseRequest) -> TrantorResult<BrowsePage> {
+        let mut files: Vec<FileRecord> = self
+            .visible(request.root)
+            .filter(|f| {
+                request
+                    .category
+                    .is_none_or(|c| FileCategory::of_extension(f.extension.as_deref()) == c)
+            })
+            .cloned()
+            .collect();
+        match request.order {
+            BrowseOrder::Recent => {
+                files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then(a.id.0.cmp(&b.id.0)))
+            }
+            BrowseOrder::Name => files.sort_by(|a, b| {
+                a.file_name()
+                    .to_lowercase()
+                    .cmp(&b.file_name().to_lowercase())
+            }),
+            BrowseOrder::Largest => files.sort_by_key(|f| std::cmp::Reverse(f.size_bytes)),
+        }
+        let total = files.len() as u64;
+        let files = files
+            .into_iter()
+            .skip(request.offset as usize)
+            .take(request.limit as usize)
+            .collect();
+        Ok(BrowsePage { files, total })
+    }
+
     fn index_health(&self) -> TrantorResult<IndexHealth> {
         let count = |s: FileState| self.files.iter().filter(|f| f.state == s).count() as u64;
         Ok(IndexHealth {
@@ -170,6 +230,7 @@ impl AppCommands for MockApp {
             failed: 0,
             stale: count(FileState::Missing),
             inaccessible: count(FileState::Unreadable),
+            ..IndexHealth::default()
         })
     }
 

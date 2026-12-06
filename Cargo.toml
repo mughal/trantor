@@ -35,6 +35,9 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 tempfile = "3"
 globset = "0.4"
 file-id = "0.2"
+egui_extras = { version = "0.38", default-features = false, features = ["image", "file"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+dirs = "6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

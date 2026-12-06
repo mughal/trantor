@@ -1,15 +1,23 @@
 //! Application layer: the typed command API used by both `trantor-desktop`
 //! and `trantor-cli`, plus capability reporting and data-directory policy.
 //!
-//! Phase 0 ships [`MockApp`], an in-memory implementation over synthetic data,
-//! so the GUI and CLI can be built against the real command surface before
-//! storage, scanning and search exist.
+//! [`LocalApp`] is the real implementation over the on-disk index (Phase 1:
+//! roots, scanning, filename search). [`MockApp`] is an in-memory
+//! implementation over synthetic data, kept for UI tests.
 
+pub mod browse;
+pub mod local;
 pub mod mock;
 pub mod paths;
+pub mod scan;
+pub mod suggest;
 
+pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
+pub use local::{LocalApp, LocalOptions};
 pub use mock::MockApp;
+pub use suggest::{FolderSuggestion, suggested_folders};
 
+use std::path::Path;
 use trantor_domain::ports::CrateStatus;
 use trantor_domain::{RootId, ScanRoot, SearchPage, SearchRequest, TrantorResult};
 
@@ -24,14 +32,29 @@ pub struct IndexHealth {
     pub skipped: u64,
     pub failed: u64,
     pub stale: u64,
+    /// Unreadable files plus files of offline roots.
     pub inaccessible: u64,
+    /// Roots that have never finished a scan.
+    pub unscanned_roots: u64,
+    /// Root being scanned right now, if any.
+    pub scanning: Option<RootId>,
+    /// Files seen so far by the scan in progress.
+    pub scan_discovered: u64,
+    /// Last background indexing error, shown on the health panel.
+    pub last_error: Option<String>,
 }
 
 impl IndexHealth {
-    /// True only when nothing is queued, failed, stale or inaccessible.
+    /// True only when every root has been scanned and nothing is queued,
+    /// running, failed, stale or inaccessible.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.queued == 0 && self.failed == 0 && self.stale == 0 && self.inaccessible == 0
+        self.queued == 0
+            && self.failed == 0
+            && self.stale == 0
+            && self.inaccessible == 0
+            && self.unscanned_roots == 0
+            && self.scanning.is_none()
     }
 }
 
@@ -40,6 +63,16 @@ impl IndexHealth {
 pub trait AppCommands: Send + Sync {
     fn search(&self, request: &SearchRequest) -> TrantorResult<SearchPage>;
     fn roots(&self) -> TrantorResult<Vec<ScanRoot>>;
+    /// Approve a folder for indexing. Does not start a scan; call
+    /// [`AppCommands::request_rescan`] for that (ADR-0007: nothing is indexed
+    /// before the user confirms). Overlapping roots are refused.
+    fn add_root(&self, path: &Path) -> TrantorResult<ScanRoot>;
+    /// Forget a root and all of its index data. Source files are untouched.
+    fn remove_root(&self, id: RootId) -> TrantorResult<()>;
+    /// Visible file counts per file-type category, for one root or all.
+    fn category_counts(&self, root: Option<RootId>) -> TrantorResult<CategoryCounts>;
+    /// List files without a text query (dashboard drill-down).
+    fn list_files(&self, request: &BrowseRequest) -> TrantorResult<BrowsePage>;
     fn index_health(&self) -> TrantorResult<IndexHealth>;
     fn pause_indexing(&self) -> TrantorResult<()>;
     fn resume_indexing(&self) -> TrantorResult<()>;

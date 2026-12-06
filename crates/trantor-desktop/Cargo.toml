@@ -1,6 +1,6 @@
 [package]
 name = "trantor-desktop"
-description = "Trantor native desktop GUI (egui/eframe). Phase 0 shell over mock application commands."
+description = "Trantor native desktop GUI (egui/eframe). Explorer-style browser and filename search over the local index."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,12 +14,21 @@ path = "src/main.rs"
 [features]
 default = ["gui"]
 # The native window. Disable for headless builds/tests of the view-model.
-gui = ["dep:eframe"]
+gui = ["dep:eframe", "dep:egui_extras", "dep:image"]
 
 [dependencies]
 trantor-domain.workspace = true
 trantor-app.workspace = true
 eframe = { workspace = true, optional = true }
+egui_extras = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+time = { workspace = true, features = ["local-offset"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

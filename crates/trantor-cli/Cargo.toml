@@ -1,6 +1,6 @@
 [package]
 name = "trantor-cli"
-description = "Trantor command-line interface: version, diagnostics (doctor) and Phase 0 placeholder commands."
+description = "Trantor command-line interface: version, diagnostics (doctor) and roots, scan and filename search."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

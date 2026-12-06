@@ -10,6 +10,7 @@
 //!   [`DiscoverySink`] a scanner writes into.
 //! - Versioned, embedded migrations ([`migrations`]).
 
+mod browse;
 pub mod clock;
 mod codec;
 mod files;
@@ -20,6 +21,7 @@ mod roots;
 mod search;
 mod store;
 
+pub use browse::{ListFilter, ListOrder};
 pub use clock::{Clock, ManualClock};
 pub use files::{ScanSink, ScanTotals};
 pub use store::{Store, StoreOptions};

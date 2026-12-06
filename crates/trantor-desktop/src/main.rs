@@ -1,18 +1,20 @@
-//! Trantor desktop entry point.
-//!
-//! Phase 0: a native window over [`trantor_app::MockApp`] with search,
-//! keyboard selection, index health and pause/resume. Results are synthetic
-//! and the window says so.
+//! Trantor desktop entry point: an Explorer-style window over the local
+//! index (Phase 1: folders, file-type dashboard, filename search).
 
 // Hide the console window on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(feature = "gui")]
+mod actions;
+#[cfg(feature = "gui")]
 mod ui;
 
 #[cfg(feature = "gui")]
 fn main() -> std::process::ExitCode {
-    match ui::run() {
+    // Read the local UTC offset before any other thread starts.
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let app = trantor_app::LocalApp::open_default().map_err(|e| e.to_string());
+    match ui::run(app, offset) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("trantor: failed to start the window: {e}");
