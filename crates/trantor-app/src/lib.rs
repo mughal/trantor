@@ -5,6 +5,9 @@
 //! roots, scanning, filename search). [`MockApp`] is an in-memory
 //! implementation over synthetic data, kept for UI tests.
 
+#[cfg(feature = "llm")]
+pub mod ai;
+pub mod ai_types;
 pub mod browse;
 pub mod content;
 pub mod dupes;
@@ -17,6 +20,9 @@ pub mod scan;
 pub mod semantic;
 pub mod suggest;
 
+pub use ai_types::{
+    AiAnswer, AiAnswerState, AiConfig, AiSource, AiStatus, AiTest, FileSummary, ai_copy,
+};
 pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
 pub use dupes::{DuplicateCounts, DuplicateStat};
 pub use local::{LocalApp, LocalOptions};
@@ -201,6 +207,52 @@ pub trait AppCommands: Send + Sync {
             "semantic search is not in this build",
         ))
     }
+
+    // ---- optional AI service (OpenAI-compatible) ----------------------
+
+    /// AI settings, connection test, summary progress and the last answer.
+    fn ai_status(&self) -> AiStatus {
+        AiStatus::default()
+    }
+    /// Start a connection test of these settings in the background; the
+    /// result shows in [`AiStatus::test`]. Sends no file content.
+    fn test_ai(&self, _config: &AiConfig) -> TrantorResult<()> {
+        Err(no_ai())
+    }
+    /// Save settings that passed [`Self::test_ai`] (refused otherwise) and
+    /// start summarising. The key goes to the OS credential store.
+    fn save_ai(&self, _config: &AiConfig) -> TrantorResult<()> {
+        Err(no_ai())
+    }
+    /// Turn the AI service off and delete its key. With `forget_summaries`
+    /// the summaries it wrote are deleted too.
+    fn remove_ai(&self, _forget_summaries: bool) -> TrantorResult<()> {
+        Err(no_ai())
+    }
+    /// Pause or resume background summaries (remembered).
+    fn set_ai_paused(&self, _paused: bool) -> TrantorResult<()> {
+        Err(no_ai())
+    }
+    /// Try files whose summary failed again.
+    fn retry_ai_failures(&self) -> TrantorResult<()> {
+        Err(no_ai())
+    }
+    /// Answer a question from the user's files: retrieve locally, send only
+    /// the best excerpts, show the answer with its sources. Runs in the
+    /// background; see [`AiStatus::answer`].
+    fn ask_ai(&self, _question: &str, _roots: &[RootId]) -> TrantorResult<()> {
+        Err(no_ai())
+    }
+    /// Forget the answer shown.
+    fn clear_ai_answer(&self) {}
+    /// The AI summary of one file, if one was written.
+    fn file_summary(&self, _file: trantor_domain::FileId) -> TrantorResult<Option<FileSummary>> {
+        Ok(None)
+    }
+}
+
+fn no_ai() -> trantor_domain::TrantorError {
+    trantor_domain::TrantorError::unsupported("AI features are not in this build")
 }
 
 /// Status of every feature crate compiled into this build. Crates disabled by

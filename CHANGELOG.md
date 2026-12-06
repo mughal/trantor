@@ -5,6 +5,28 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — optional AI service: summaries and Ask AI (ADR-0008)
+- `trantor-llm`: OpenAI Chat Completions client (ureq + rustls), endpoint
+  normalisation and local / private network / internet classification,
+  plain-language errors, connection test, summary and question prompts with
+  an injection guard, citation checking. API key in Windows Credential
+  Manager (`keyring`), never in the index.
+- `trantor-storage` migration `0006_summaries`: one summary per file keyed by
+  size and mtime (backlog and new/changed files form one work list),
+  `fts_summaries` full-text index, `match_chunks_any` and `chunk_text` for
+  question retrieval.
+- `trantor-domain`: `MatchKind::Summary`.
+- `trantor-app`: background summary thread (pausable, back-off on service
+  problems), summaries merged into search, `ai_status`, `test_ai`, `save_ai`
+  (only after a passed test of the same values), `remove_ai`,
+  `set_ai_paused`, `retry_ai_failures`, `ask_ai`, `file_summary`, and shared
+  privacy wording `ai_copy`.
+- Desktop: Settings › AI assistant (URL, model, optional key, Test, Save
+  enabled only after a passed test, boxed privacy notice); summaries in the
+  preview pane with "sent to *host*, which can read it"; status-bar progress
+  with Pause/Resume; "Ask AI" button (Ctrl+Enter) with an answer panel,
+  numbered sources and a note of what was sent where.
+
 ### Added — Phase 3 semantic search (ADR-0004)
 - `trantor-embed`: offline ONNX embedding with tract (pure Rust, no native
   runtime): tokenizer.json via `tokenizers`, dynamic batch/sequence sizes,

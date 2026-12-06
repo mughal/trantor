@@ -62,6 +62,8 @@ struct Shared {
     owner: String,
     #[cfg(feature = "semantic")]
     semantic: Arc<crate::semantic::Engine>,
+    #[cfg(feature = "llm")]
+    ai: Arc<crate::ai::Engine>,
 }
 
 impl Shared {
@@ -119,6 +121,32 @@ impl LocalApp {
         walker: Box<dyn RootWalker>,
         options: LocalOptions,
     ) -> TrantorResult<Self> {
+        Self::build(store, walker, options, None)
+    }
+
+    /// Like [`Self::with_store`] with an explicit API-key store (tests).
+    #[cfg(feature = "llm")]
+    pub fn with_key_store(
+        store: Store,
+        walker: Box<dyn RootWalker>,
+        options: LocalOptions,
+        keys: Box<dyn trantor_llm::secret::KeyStore>,
+    ) -> TrantorResult<Self> {
+        Self::build(store, walker, options, Some(keys))
+    }
+
+    fn build(
+        store: Store,
+        walker: Box<dyn RootWalker>,
+        options: LocalOptions,
+        #[cfg(feature = "llm")] keys: Option<Box<dyn trantor_llm::secret::KeyStore>>,
+        #[cfg(not(feature = "llm"))] _keys: Option<()>,
+    ) -> TrantorResult<Self> {
+        #[cfg(feature = "llm")]
+        let ai = Arc::new(crate::ai::Engine::new(
+            &store,
+            keys.unwrap_or_else(trantor_llm::secret::system_store),
+        ));
         #[cfg(feature = "semantic")]
         let semantic = Arc::new(crate::semantic::Engine::new(
             &store,
@@ -130,6 +158,8 @@ impl LocalApp {
         let shared = Arc::new(Shared {
             #[cfg(feature = "semantic")]
             semantic,
+            #[cfg(feature = "llm")]
+            ai,
             store,
             walker,
             paused: AtomicBool::new(false),
@@ -143,6 +173,17 @@ impl LocalApp {
         });
         let worker = if options.background_indexer {
             recover_interrupted(&shared.store)?;
+            // AI summaries run on their own thread: a slow service never
+            // holds up indexing. Not joined on drop (a request in flight can
+            // take minutes); it only reads and writes through the store.
+            #[cfg(feature = "llm")]
+            {
+                let s = Arc::clone(&shared);
+                std::thread::Builder::new()
+                    .name("trantor-ai-summaries".into())
+                    .spawn(move || ai_loop(&s))
+                    .map_err(|e| TrantorError::internal(format!("start summaries: {e}")))?;
+            }
             let s = Arc::clone(&shared);
             Some(
                 std::thread::Builder::new()
@@ -394,18 +435,126 @@ fn run_job(shared: &Shared, job: JobRecord) {
     }
 }
 
+/// Keyword (+ meaning when a model is ready) search, plus files whose AI
+/// summary matches, placed before path-only matches.
+fn search_shared(shared: &Shared, request: &SearchRequest) -> TrantorResult<SearchPage> {
+    let store = &shared.store;
+    let keyword = |r: &SearchRequest| store.find(r, &CancelToken::new());
+    #[cfg(feature = "semantic")]
+    let mut page = shared.semantic.search(store, request, &keyword)?;
+    #[cfg(not(feature = "semantic"))]
+    let mut page = keyword(request)?;
+    if request.mode != trantor_domain::SearchMode::Filename && request.offset == 0 {
+        let extra: Vec<_> = store
+            .search_summaries(request, false, request.limit.min(50))?
+            .into_iter()
+            .filter(|h| !page.hits.iter().any(|x| x.file_id == h.file_id))
+            .collect();
+        if !extra.is_empty() {
+            let at = page
+                .hits
+                .iter()
+                .position(|h| h.match_kind == trantor_domain::MatchKind::Path)
+                .unwrap_or(page.hits.len());
+            page.total = page.total.map(|t| t + extra.len() as u64);
+            page.hits.splice(at..at, extra);
+            page.hits.truncate(request.limit as usize);
+        }
+    }
+    Ok(page)
+}
+
+/// The store of a [`Shared`], owned (for the question thread).
+#[cfg(feature = "llm")]
+struct SharedStore(Arc<Shared>);
+
+#[cfg(feature = "llm")]
+impl std::ops::Deref for SharedStore {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.0.store
+    }
+}
+
+#[cfg(feature = "llm")]
+fn ai_loop(shared: &Shared) {
+    while !shared.shutdown.load(Ordering::Acquire) {
+        if shared.paused.load(Ordering::Acquire) {
+            shared.sleep(Duration::from_secs(1));
+            continue;
+        }
+        match shared.ai.summarize_one(&shared.store) {
+            Ok(true) => {}
+            Ok(false) => shared.sleep(Duration::from_secs(3)),
+            Err(_) => shared.sleep(Duration::from_secs(10)),
+        }
+    }
+}
+
 impl AppCommands for LocalApp {
     fn search(&self, request: &SearchRequest) -> TrantorResult<SearchPage> {
-        let store = &self.shared.store;
-        let keyword = |r: &SearchRequest| store.find(r, &CancelToken::new());
-        #[cfg(feature = "semantic")]
-        {
-            self.shared.semantic.search(store, request, &keyword)
-        }
-        #[cfg(not(feature = "semantic"))]
-        {
-            keyword(request)
-        }
+        search_shared(&self.shared, request)
+    }
+
+    #[cfg(feature = "llm")]
+    fn ai_status(&self) -> crate::AiStatus {
+        self.shared.ai.status(&self.shared.store)
+    }
+
+    #[cfg(feature = "llm")]
+    fn test_ai(&self, config: &crate::AiConfig) -> TrantorResult<()> {
+        self.shared.ai.start_test(config)
+    }
+
+    #[cfg(feature = "llm")]
+    fn save_ai(&self, config: &crate::AiConfig) -> TrantorResult<()> {
+        self.shared.ai.save(&self.shared.store, config)?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "llm")]
+    fn remove_ai(&self, forget_summaries: bool) -> TrantorResult<()> {
+        self.shared.ai.remove(&self.shared.store, forget_summaries)
+    }
+
+    #[cfg(feature = "llm")]
+    fn set_ai_paused(&self, paused: bool) -> TrantorResult<()> {
+        self.shared.ai.set_paused(&self.shared.store, paused)?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "llm")]
+    fn retry_ai_failures(&self) -> TrantorResult<()> {
+        self.shared.ai.retry_failures(&self.shared.store)?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "llm")]
+    fn ask_ai(&self, question: &str, roots: &[RootId]) -> TrantorResult<()> {
+        let shared = Arc::clone(&self.shared);
+        let search = Arc::new(move |r: &SearchRequest| search_shared(&shared, r).map(|p| p.hits));
+        self.shared.ai.start_ask(
+            SharedStore(Arc::clone(&self.shared)),
+            question,
+            roots,
+            search,
+        )
+    }
+
+    #[cfg(feature = "llm")]
+    fn clear_ai_answer(&self) {
+        self.shared.ai.clear_answer();
+    }
+
+    #[cfg(feature = "llm")]
+    fn file_summary(
+        &self,
+        file: trantor_domain::FileId,
+    ) -> TrantorResult<Option<crate::FileSummary>> {
+        self.shared.ai.file_summary(&self.shared.store, file)
     }
 
     fn roots(&self) -> TrantorResult<Vec<ScanRoot>> {

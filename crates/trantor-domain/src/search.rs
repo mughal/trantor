@@ -88,6 +88,8 @@ pub enum MatchKind {
     Path,
     Content,
     Semantic,
+    /// Words in the file's AI summary (optional LLM feature).
+    Summary,
 }
 
 /// One search result.

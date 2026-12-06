@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
-    AppCommands, BrowseOrder, BrowseRequest, CategoryCounts, DuplicateCounts, FileCategory,
-    IndexHealth, SemanticState, SemanticStatus, semantic_copy, suggested_folders,
+    AiAnswerState, AiConfig, AiStatus, AiTest, AppCommands, BrowseOrder, BrowseRequest,
+    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, IndexHealth, SemanticState,
+    SemanticStatus, semantic_copy, suggested_folders,
 };
 use trantor_domain::{
     FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
@@ -239,6 +240,17 @@ pub struct DesktopState<A: AppCommands> {
     pub settings_open: bool,
     /// Text box for the user's own model folder.
     pub model_folder_input: String,
+    /// AI service settings, summary progress and the last answer.
+    pub ai: AiStatus,
+    /// AI settings being typed (Settings window).
+    pub ai_input: AiConfig,
+    /// The values the last connection test was started with; Save is only
+    /// offered while the inputs still equal them and the test passed.
+    ai_tested: Option<AiConfig>,
+    /// The AI form is open for editing although settings are saved.
+    pub ai_editing: bool,
+    /// AI summary of the selected file (file, summary if any).
+    pub summary: Option<(FileId, Option<FileSummary>)>,
 }
 
 impl<A: AppCommands> DesktopState<A> {
@@ -288,6 +300,11 @@ impl<A: AppCommands> DesktopState<A> {
             model_ready_note: false,
             settings_open: false,
             model_folder_input: String::new(),
+            ai: AiStatus::default(),
+            ai_input: AiConfig::default(),
+            ai_tested: None,
+            ai_editing: false,
+            summary: None,
         };
         s.refresh();
         if s.roots.is_empty() {
@@ -364,6 +381,7 @@ impl<A: AppCommands> DesktopState<A> {
     pub fn open_settings(&mut self) {
         self.settings_open = true;
         self.load_semantic();
+        self.load_ai();
     }
 
     /// Use the folder typed in (or picked for) the "own model" box.
@@ -394,6 +412,168 @@ impl<A: AppCommands> DesktopState<A> {
         }
         self.model_ready_note = false;
         self.load_semantic();
+    }
+
+    // ---- AI service ------------------------------------------------------
+
+    /// Reload AI status (cheap enough to call while a test or answer runs).
+    pub fn load_ai(&mut self) {
+        self.ai = self.app.ai_status();
+    }
+
+    /// A connection test or an answer is in progress (poll faster).
+    #[must_use]
+    pub fn ai_busy(&self) -> bool {
+        self.ai.test == AiTest::Running || matches!(self.ai.answer, AiAnswerState::Working { .. })
+    }
+
+    /// Show the URL/model/key form (first setup, or "Change").
+    #[must_use]
+    pub fn ai_form_open(&self) -> bool {
+        !self.ai.configured || self.ai_editing
+    }
+
+    /// "Change settings": fill the form with the saved values (the key is
+    /// never read back; leave it empty to keep using no key, or retype it).
+    pub fn edit_ai(&mut self) {
+        self.ai_editing = true;
+        self.ai_input = AiConfig {
+            base_url: self.ai.base_url.clone(),
+            model: self.ai.model.clone(),
+            api_key: String::new(),
+        };
+        self.ai_tested = None;
+    }
+
+    pub fn cancel_ai_edit(&mut self) {
+        self.ai_editing = false;
+        self.ai_tested = None;
+    }
+
+    /// "Test connection" with the values typed.
+    pub fn test_ai(&mut self) {
+        self.error = None;
+        let cfg = self.ai_input.clone();
+        if self.report(self.app.test_ai(&cfg)).is_some() {
+            self.ai_tested = Some(cfg);
+        } else {
+            self.ai_tested = None;
+        }
+        self.load_ai();
+    }
+
+    /// Save is enabled only after a passed test of exactly these values.
+    #[must_use]
+    pub fn can_save_ai(&self) -> bool {
+        matches!(self.ai.test, AiTest::Passed(_)) && self.ai_tested.as_ref() == Some(&self.ai_input)
+    }
+
+    /// The typed values differ from the ones last tested.
+    #[must_use]
+    pub fn ai_input_changed_since_test(&self) -> bool {
+        self.ai_tested.as_ref().is_some_and(|t| *t != self.ai_input)
+    }
+
+    pub fn save_ai(&mut self) {
+        if !self.can_save_ai() {
+            self.error = Some("Test the connection successfully before saving".into());
+            return;
+        }
+        self.error = None;
+        let cfg = self.ai_input.clone();
+        if self.report(self.app.save_ai(&cfg)).is_some() {
+            self.ai_input.api_key.clear();
+            self.ai_tested = None;
+            self.ai_editing = false;
+            self.set_notice("AI service saved; summaries start in the background");
+        }
+        self.load_ai();
+    }
+
+    /// Turn the AI service off; optionally delete the summaries it wrote.
+    pub fn remove_ai(&mut self, forget_summaries: bool) {
+        if self.report(self.app.remove_ai(forget_summaries)).is_some() {
+            self.set_notice(if forget_summaries {
+                "AI service removed and its summaries deleted"
+            } else {
+                "AI service removed; existing summaries are kept"
+            });
+            self.ai_input = AiConfig::default();
+            self.ai_tested = None;
+            self.ai_editing = false;
+            self.summary = None;
+        }
+        self.load_ai();
+    }
+
+    pub fn toggle_ai_pause(&mut self) {
+        let paused = !self.ai.paused;
+        self.report(self.app.set_ai_paused(paused));
+        self.load_ai();
+    }
+
+    pub fn retry_ai(&mut self) {
+        if self.report(self.app.retry_ai_failures()).is_some() {
+            self.set_notice("Trying failed summaries again");
+        }
+        self.load_ai();
+    }
+
+    /// "Ask AI" with the text in the search box. Also runs the ordinary
+    /// search so the result list shows the files found.
+    pub fn ask_ai(&mut self) {
+        let q = self.query.trim().to_owned();
+        if q.is_empty() {
+            self.error = Some("Type a question in the search box, then press Ask AI".into());
+            return;
+        }
+        self.error = None;
+        let roots: Vec<RootId> = self.root_filter.into_iter().collect();
+        self.report(self.app.ask_ai(&q, &roots));
+        self.run_search();
+        self.load_ai();
+    }
+
+    pub fn clear_ai_answer(&mut self) {
+        self.app.clear_ai_answer();
+        self.load_ai();
+    }
+
+    /// Load the AI summary of the selected file when the selection changed
+    /// (or `force`).
+    pub fn sync_summary(&mut self, force: bool) {
+        let Some(id) = self.selected_item().map(|i| i.file_id) else {
+            self.summary = None;
+            return;
+        };
+        if !force && self.summary.as_ref().is_some_and(|(f, _)| *f == id) {
+            return;
+        }
+        let s = self.app.file_summary(id).ok().flatten();
+        self.summary = Some((id, s));
+    }
+
+    /// Footer text about AI summaries, when the service is configured.
+    #[must_use]
+    pub fn ai_status_text(&self) -> Option<String> {
+        let a = &self.ai;
+        if !a.configured {
+            return None;
+        }
+        let progress = format!("{} done, {} to go", a.done, a.pending);
+        Some(if a.paused {
+            format!("AI summaries paused ({progress})")
+        } else if self.app.is_paused() {
+            format!("AI summaries wait while indexing is paused ({progress})")
+        } else if let Some(p) = &a.problem {
+            format!("AI summaries waiting: {p}")
+        } else if let Some(f) = &a.working_on {
+            format!("AI summarising {f} ({progress})")
+        } else if a.pending > 0 {
+            format!("AI summaries: {progress}")
+        } else {
+            format!("AI summaries up to date ({} done)", a.done)
+        })
     }
 
     /// Show a short confirmation in the footer for a few seconds.
@@ -433,6 +613,8 @@ impl<A: AppCommands> DesktopState<A> {
             self.health = h;
         }
         self.load_semantic();
+        self.load_ai();
+        self.sync_summary(true);
         if let Some(c) = self.report(self.app.category_counts(self.root_filter)) {
             self.counts = c;
         }
@@ -1088,6 +1270,125 @@ mod tests {
             self.set(|s| s.state = SemanticState::Off);
             Ok(())
         }
+    }
+
+    /// Mock index plus a scripted AI service.
+    struct Ai {
+        inner: MockApp,
+        status: std::sync::Mutex<AiStatus>,
+    }
+
+    impl AppCommands for Ai {
+        fn search(
+            &self,
+            r: &SearchRequest,
+        ) -> trantor_domain::TrantorResult<trantor_domain::SearchPage> {
+            self.inner.search(r)
+        }
+        fn roots(&self) -> trantor_domain::TrantorResult<Vec<ScanRoot>> {
+            self.inner.roots()
+        }
+        fn add_root(&self, p: &std::path::Path) -> trantor_domain::TrantorResult<ScanRoot> {
+            self.inner.add_root(p)
+        }
+        fn remove_root(&self, id: RootId) -> trantor_domain::TrantorResult<()> {
+            self.inner.remove_root(id)
+        }
+        fn category_counts(
+            &self,
+            r: Option<RootId>,
+        ) -> trantor_domain::TrantorResult<CategoryCounts> {
+            self.inner.category_counts(r)
+        }
+        fn list_files(
+            &self,
+            r: &BrowseRequest,
+        ) -> trantor_domain::TrantorResult<trantor_app::BrowsePage> {
+            self.inner.list_files(r)
+        }
+        fn duplicate_counts(
+            &self,
+            r: Option<RootId>,
+        ) -> trantor_domain::TrantorResult<DuplicateCounts> {
+            self.inner.duplicate_counts(r)
+        }
+        fn list_duplicates(
+            &self,
+            r: &BrowseRequest,
+        ) -> trantor_domain::TrantorResult<trantor_app::DuplicatePage> {
+            self.inner.list_duplicates(r)
+        }
+        fn index_health(&self) -> trantor_domain::TrantorResult<IndexHealth> {
+            self.inner.index_health()
+        }
+        fn pause_indexing(&self) -> trantor_domain::TrantorResult<()> {
+            self.inner.pause_indexing()
+        }
+        fn resume_indexing(&self) -> trantor_domain::TrantorResult<()> {
+            self.inner.resume_indexing()
+        }
+        fn is_paused(&self) -> bool {
+            self.inner.is_paused()
+        }
+        fn request_rescan(&self, r: RootId) -> trantor_domain::TrantorResult<()> {
+            self.inner.request_rescan(r)
+        }
+        fn ai_status(&self) -> AiStatus {
+            self.status.lock().expect("lock").clone()
+        }
+        fn test_ai(&self, _c: &AiConfig) -> trantor_domain::TrantorResult<()> {
+            self.status.lock().expect("lock").test = AiTest::Passed("OK".into());
+            Ok(())
+        }
+        fn save_ai(&self, c: &AiConfig) -> trantor_domain::TrantorResult<()> {
+            let mut s = self.status.lock().expect("lock");
+            s.configured = true;
+            s.base_url = c.base_url.clone();
+            s.host = "api.example.com".into();
+            s.pending = 5;
+            s.test = AiTest::Idle;
+            Ok(())
+        }
+        fn set_ai_paused(&self, p: bool) -> trantor_domain::TrantorResult<()> {
+            self.status.lock().expect("lock").paused = p;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ai_save_needs_a_passed_test_of_the_same_values() {
+        let app = Ai {
+            inner: MockApp::with_sample_data(),
+            status: std::sync::Mutex::new(AiStatus {
+                available: true,
+                ..AiStatus::default()
+            }),
+        };
+        let mut s = DesktopState::with_suggestions(app, Vec::new());
+        assert!(s.ai_form_open());
+        assert_eq!(s.ai_status_text(), None);
+        s.ai_input.base_url = "https://api.example.com/v1".into();
+        s.ai_input.model = "m".into();
+        assert!(!s.can_save_ai());
+        s.save_ai();
+        assert!(!s.ai.configured, "save without a test is refused");
+        s.test_ai();
+        assert!(s.can_save_ai());
+        s.ai_input.model = "other".into();
+        assert!(!s.can_save_ai() && s.ai_input_changed_since_test());
+        s.ai_input.model = "m".into();
+        s.ai_input.api_key = "sk-x".into();
+        assert!(!s.can_save_ai(), "a different key needs a new test");
+        s.test_ai();
+        s.save_ai();
+        assert!(s.ai.configured && !s.ai_form_open());
+        assert!(s.ai_input.api_key.is_empty(), "key not kept in the form");
+        assert_eq!(
+            s.ai_status_text().as_deref(),
+            Some("AI summaries: 0 done, 5 to go")
+        );
+        s.toggle_ai_pause();
+        assert!(s.ai_status_text().is_some_and(|t| t.contains("paused")));
     }
 
     fn semantic_state() -> DesktopState<Semantic> {

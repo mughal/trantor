@@ -13,7 +13,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use trantor_app::facts::{FileFacts, file_facts};
 use trantor_app::{
-    AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp, SemanticState, semantic_copy,
+    AiAnswerState, AiTest, AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp,
+    SemanticState, ai_copy, semantic_copy,
 };
 use trantor_desktop::state::{DesktopState, ListItem, View, download_progress};
 use trantor_domain::{FileId, FileState, MatchKind, RootState, Timestamp};
@@ -103,6 +104,10 @@ fn human_size(n: u64) -> String {
 
 /// Accent for duplicate markers.
 const DUP_COLOR: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
+/// Accent of AI features.
+const AI_COLOR: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
+/// "Who can read this" notices.
+const PRIVACY_COLOR: Color32 = Color32::from_rgb(0xB4, 0x53, 0x09);
 
 /// What a dashboard tile click hit.
 enum TileClick {
@@ -273,7 +278,12 @@ impl TrantorApp {
         if esc {
             self.state.cancel();
         }
-        if enter && let Some(item) = self.state.selected_item() {
+        let ask = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+        if ask {
+            if self.state.ai.configured {
+                self.state.ask_ai();
+            }
+        } else if enter && let Some(item) = self.state.selected_item() {
             let r = actions::open(&item.path);
             self.note(r);
         }
@@ -344,6 +354,10 @@ impl TrantorApp {
                     ui.close();
                     self.state.open_settings();
                 }
+                if ui.button("AI assistant…").clicked() {
+                    ui.close();
+                    self.state.open_settings();
+                }
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("About Trantor").clicked() {
@@ -368,6 +382,21 @@ impl TrantorApp {
             let crumb = self.breadcrumb();
             ui.label(RichText::new(crumb).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.state.ai.configured {
+                    let busy = matches!(self.state.ai.answer, AiAnswerState::Working { .. });
+                    let ask = ui
+                        .add_enabled(
+                            !busy && !self.state.query.trim().is_empty(),
+                            egui::Button::new(RichText::new("Ask AI").color(AI_COLOR)),
+                        )
+                        .on_hover_text(ai_copy::ask_tooltip(&self.state.ai.host))
+                        .on_disabled_hover_text(
+                            "Type a question in the search box, then press Ask AI (Ctrl+Enter)",
+                        );
+                    if ask.clicked() {
+                        self.state.ask_ai();
+                    }
+                }
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.state.query)
                         .hint_text("Search names and document text (Ctrl+K)")
@@ -961,14 +990,16 @@ impl TrantorApp {
                                 .as_deref()
                                 .map(|l| format!("[{l}] "))
                                 .unwrap_or_default();
-                            let kind = if item.match_kind == Some(MatchKind::Semantic) {
-                                "≈ "
-                            } else {
-                                ""
+                            let kind = match item.match_kind {
+                                Some(MatchKind::Semantic) => "≈ ",
+                                Some(MatchKind::Summary) => "AI: ",
+                                _ => "",
                             };
                             ui.label(RichText::new(format!("{kind}{loc}{ex}")).italics())
                                 .on_hover_text(if kind.is_empty() {
                                     item.folder.clone()
+                                } else if item.match_kind == Some(MatchKind::Summary) {
+                                    format!("Matched the AI summary. {}", item.folder)
                                 } else {
                                     format!("Similar meaning. {}", item.folder)
                                 });
@@ -1089,6 +1120,7 @@ impl TrantorApp {
                         MatchKind::Path => "folder path",
                         MatchKind::Content => "words in the text",
                         MatchKind::Semantic => "similar meaning",
+                        MatchKind::Summary => "words in the AI summary",
                     });
                     ui.end_row();
                 }
@@ -1102,10 +1134,10 @@ impl TrantorApp {
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new({
-                            let head = if item.match_kind == Some(MatchKind::Semantic) {
-                                "Similar meaning"
-                            } else {
-                                "Found in the text"
+                            let head = match item.match_kind {
+                                Some(MatchKind::Semantic) => "Similar meaning",
+                                Some(MatchKind::Summary) => "Found in the AI summary",
+                                _ => "Found in the text",
                             };
                             match &item.location {
                                 Some(loc) => format!("{head}, {loc}"),
@@ -1205,16 +1237,209 @@ impl TrantorApp {
                 .fill(ui.visuals().faint_bg_color)
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Summary").strong());
+                .show(ui, |ui| self.summary_box(ui, item));
+        }
+    }
+
+    /// The AI summary spot of the preview pane.
+    fn summary_box(&self, ui: &mut egui::Ui, item: &ListItem) {
+        ui.label(RichText::new("AI summary").strong());
+        let ai = &self.state.ai;
+        let stored = self
+            .state
+            .summary
+            .as_ref()
+            .filter(|(id, _)| *id == item.file_id)
+            .and_then(|(_, s)| s.as_ref());
+        match stored {
+            Some(s) if s.text.is_some() => {
+                ui.label(s.text.clone().unwrap_or_default());
+                if !s.current {
                     ui.label(
-                        RichText::new(
-                            "A short AI summary will appear here once you connect an AI \
-                             provider in a later version. Nothing is sent anywhere today.",
-                        )
-                        .weak(),
+                        RichText::new("The file changed since; a new summary is on its way.")
+                            .weak()
+                            .italics(),
                     );
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} Model {}, {}.",
+                        ai_copy::summary_notice(&s.host),
+                        s.model,
+                        self.date(s.written_at)
+                    ))
+                    .small()
+                    .color(PRIVACY_COLOR),
+                );
+            }
+            Some(s) if s.current => {
+                ui.label(
+                    RichText::new(format!(
+                        "Could not summarise: {}",
+                        s.problem.as_deref().unwrap_or("unknown reason")
+                    ))
+                    .weak(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "The attempt sent this file's content to {}.",
+                        s.host
+                    ))
+                    .small()
+                    .color(PRIVACY_COLOR),
+                );
+            }
+            _ if !ai.available => {
+                ui.label(RichText::new("AI summaries are not included in this build.").weak());
+            }
+            _ if !ai.configured => {
+                ui.label(
+                    RichText::new(
+                        "Connect an AI service in Settings to get a short summary here. \
+                         Nothing is sent anywhere until you do.",
+                    )
+                    .weak(),
+                );
+            }
+            _ => {
+                ui.label(
+                    RichText::new(if ai.paused {
+                        "Waiting: AI summaries are paused."
+                    } else {
+                        "Waiting in line to be summarised."
+                    })
+                    .weak(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "When its turn comes, this file's content is sent to {}, which can read it.",
+                        ai.host
+                    ))
+                    .small()
+                    .color(PRIVACY_COLOR),
+                );
+            }
+        }
+    }
+
+    // ---- AI answer -----------------------------------------------------
+
+    /// The answer to "Ask AI", above the result list.
+    fn ai_answer(&mut self, ui: &mut egui::Ui) {
+        let answer = self.state.ai.answer.clone();
+        if answer == AiAnswerState::Idle {
+            return;
+        }
+        let mut close = false;
+        let mut select: Option<trantor_domain::FileId> = None;
+        let mut open_path: Option<std::path::PathBuf> = None;
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(Stroke::new(1.0, AI_COLOR))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("AI answer").strong().color(AI_COLOR));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            close = true;
+                        }
+                    });
                 });
+                match &answer {
+                    AiAnswerState::Idle => {}
+                    AiAnswerState::Working { question } => {
+                        ui.label(RichText::new(question).italics());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!(
+                                "Finding passages on this computer, then asking {}…",
+                                self.state.ai.host
+                            ));
+                        });
+                        ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    }
+                    AiAnswerState::Failed { question, message } => {
+                        ui.label(RichText::new(question).italics());
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                    }
+                    AiAnswerState::Done(a) => {
+                        ui.label(RichText::new(&a.question).italics());
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ai_answer_text")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(&a.text).wrap());
+                            });
+                        if !a.invalid_citations.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Note: the answer cites {} which were not sent; treat those \
+                                     parts with care.",
+                                    a.invalid_citations
+                                        .iter()
+                                        .map(|n| format!("[{n}]"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ))
+                                .color(ui.visuals().warn_fg_color),
+                            );
+                        }
+                        if !a.sources.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Sources sent").weak());
+                            for src in &a.sources {
+                                let cited = a.cited.contains(&src.n);
+                                let label = match &src.location {
+                                    Some(l) => format!("[{}] {} ({l})", src.n, src.file_name),
+                                    None => format!("[{}] {}", src.n, src.file_name),
+                                };
+                                let text = if cited {
+                                    RichText::new(label).strong()
+                                } else {
+                                    RichText::new(label).weak()
+                                };
+                                let r = ui.link(text).on_hover_text(format!(
+                                    "{}\n\nSent:\n{}",
+                                    src.path.display(),
+                                    src.sent_text
+                                ));
+                                if r.clicked() {
+                                    select = Some(src.file_id);
+                                    open_path = Some(src.path.clone());
+                                }
+                            }
+                        }
+                        ui.add_space(4.0);
+                        let files = a.sources.len();
+                        ui.label(
+                            RichText::new(ai_copy::answer_notice(&a.host, files, files))
+                                .small()
+                                .color(PRIVACY_COLOR),
+                        );
+                        ui.label(
+                            RichText::new("AI answers can be wrong; check the sources.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                }
+            });
+        ui.add_space(6.0);
+        if close {
+            self.state.clear_ai_answer();
+        }
+        if let Some(id) = select {
+            if let Some(i) = self.state.items.iter().position(|x| x.file_id == id) {
+                self.state.selected = Some(i);
+                self.scroll_to_selected = true;
+            } else if let Some(p) = open_path {
+                let r = actions::reveal(&p);
+                self.note(r);
+            }
         }
     }
 
@@ -1473,95 +1698,306 @@ impl TrantorApp {
             return;
         }
         let mut open = true;
+        let max_h = ctx.content_rect().height() - 80.0;
         egui::Window::new("Settings")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
-            .default_width(460.0)
+            .default_width(520.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_max_width(460.0);
-                ui.heading("Semantic search");
-                ui.label(RichText::new(semantic_copy::TITLE).weak());
-                ui.add_space(6.0);
-                let st = self.state.semantic.clone();
-                if st.state == SemanticState::Unavailable {
-                    ui.label("Search by meaning is not included in this build of Trantor.");
-                    return;
-                }
-                egui::Grid::new("semantic_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 4.0])
+                egui::ScrollArea::vertical()
+                    .max_height(max_h.max(200.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Status").weak());
-                        ui.label(match &st.state {
-                            SemanticState::Off => "Off (searching names and exact words only)",
-                            SemanticState::Downloading { .. } => "Downloading",
-                            SemanticState::Loading => "Getting ready",
-                            SemanticState::Ready => "On",
-                            SemanticState::Failed(_) => "Problem",
-                            SemanticState::Unavailable => "Not available",
-                        });
-                        ui.end_row();
-                        if let Some(m) = &st.model_name {
-                            ui.label(RichText::new("Model").weak());
-                            ui.label(m);
-                            ui.end_row();
-                        }
-                        if st.state == SemanticState::Ready {
-                            ui.label(RichText::new("Text passages").weak());
-                            ui.label(if st.pending > 0 {
-                                format!(
-                                    "{} understood, {} still to read",
-                                    with_thousands(st.embedded),
-                                    with_thousands(st.pending)
-                                )
-                            } else {
-                                format!("{} understood", with_thousands(st.embedded))
-                            });
-                            ui.end_row();
-                        }
+                        ui.set_max_width(520.0);
+                        self.semantic_settings(ui);
+                        ui.add_space(12.0);
+                        ui.separator();
+                        self.ai_settings(ui);
                     });
-                ui.add_space(8.0);
-                let busy = self.model_progress(ui, false);
-                if !busy && st.state == SemanticState::Off {
-                    ui.label(semantic_copy::PITCH);
-                    ui.label(RichText::new(semantic_copy::PRIVACY).weak());
-                    ui.add_space(4.0);
-                    if ui
-                        .button(RichText::new(semantic_copy::DOWNLOAD_BUTTON).strong())
-                        .clicked()
-                    {
-                        self.state.download_model();
-                    }
-                }
-                if st.state == SemanticState::Ready
-                    && ui.button("Turn off search by meaning").clicked()
-                {
-                    self.state.disable_semantic();
-                }
-                ui.add_space(10.0);
-                ui.separator();
-                ui.label(RichText::new(semantic_copy::OWN_MODEL).weak());
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.state.model_folder_input)
-                            .hint_text("Folder with model.onnx")
-                            .desired_width(250.0),
-                    );
-                    if cfg!(windows)
-                        && ui.button("Browse…").clicked()
-                        && let Some(p) = actions::pick_model_folder()
-                    {
-                        self.state.model_folder_input = p.display().to_string();
-                    }
-                    if ui.button("Use this folder").clicked() {
-                        self.state.use_model_folder();
-                    }
-                });
             });
         if !open {
             self.state.settings_open = false;
+            self.state.cancel_ai_edit();
+        }
+    }
+
+    fn semantic_settings(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(460.0);
+        ui.heading("Semantic search");
+        ui.label(RichText::new(semantic_copy::TITLE).weak());
+        ui.add_space(6.0);
+        let st = self.state.semantic.clone();
+        if st.state == SemanticState::Unavailable {
+            ui.label("Search by meaning is not included in this build of Trantor.");
+            return;
+        }
+        egui::Grid::new("semantic_grid")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Status").weak());
+                ui.label(match &st.state {
+                    SemanticState::Off => "Off (searching names and exact words only)",
+                    SemanticState::Downloading { .. } => "Downloading",
+                    SemanticState::Loading => "Getting ready",
+                    SemanticState::Ready => "On",
+                    SemanticState::Failed(_) => "Problem",
+                    SemanticState::Unavailable => "Not available",
+                });
+                ui.end_row();
+                if let Some(m) = &st.model_name {
+                    ui.label(RichText::new("Model").weak());
+                    ui.label(m);
+                    ui.end_row();
+                }
+                if st.state == SemanticState::Ready {
+                    ui.label(RichText::new("Text passages").weak());
+                    ui.label(if st.pending > 0 {
+                        format!(
+                            "{} understood, {} still to read",
+                            with_thousands(st.embedded),
+                            with_thousands(st.pending)
+                        )
+                    } else {
+                        format!("{} understood", with_thousands(st.embedded))
+                    });
+                    ui.end_row();
+                }
+            });
+        ui.add_space(8.0);
+        let busy = self.model_progress(ui, false);
+        if !busy && st.state == SemanticState::Off {
+            ui.label(semantic_copy::PITCH);
+            ui.label(RichText::new(semantic_copy::PRIVACY).weak());
+            ui.add_space(4.0);
+            if ui
+                .button(RichText::new(semantic_copy::DOWNLOAD_BUTTON).strong())
+                .clicked()
+            {
+                self.state.download_model();
+            }
+        }
+        if st.state == SemanticState::Ready && ui.button("Turn off search by meaning").clicked() {
+            self.state.disable_semantic();
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new(semantic_copy::OWN_MODEL).weak());
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.state.model_folder_input)
+                    .hint_text("Folder with model.onnx")
+                    .desired_width(250.0),
+            );
+            if cfg!(windows)
+                && ui.button("Browse…").clicked()
+                && let Some(p) = actions::pick_model_folder()
+            {
+                self.state.model_folder_input = p.display().to_string();
+            }
+            if ui.button("Use this folder").clicked() {
+                self.state.use_model_folder();
+            }
+        });
+    }
+
+    fn ai_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading(RichText::new(ai_copy::TITLE).color(AI_COLOR));
+        let ai = self.state.ai.clone();
+        if !ai.available {
+            ui.label("AI features are not included in this build of Trantor.");
+            return;
+        }
+        ui.label(ai_copy::PITCH);
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .stroke(Stroke::new(1.0, PRIVACY_COLOR))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new(ai_copy::PRIVACY).color(PRIVACY_COLOR));
+            });
+        ui.add_space(8.0);
+        if !self.state.ai_form_open() {
+            egui::Grid::new("ai_grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Service").weak());
+                    ui.label(&ai.base_url);
+                    ui.end_row();
+                    ui.label(RichText::new("Model").weak());
+                    ui.label(&ai.model);
+                    ui.end_row();
+                    ui.label(RichText::new("Content goes to").weak());
+                    ui.label(
+                        RichText::new(format!("{}, {}", ai.host, ai.where_label))
+                            .color(PRIVACY_COLOR),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("API key").weak());
+                    ui.label(if ai.has_key {
+                        format!("Yes, {}", ai.key_storage)
+                    } else {
+                        "None".to_owned()
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new("Summaries").weak());
+                    ui.label(format!(
+                        "{} written, {} to go{}{}",
+                        with_thousands(ai.done),
+                        with_thousands(ai.pending),
+                        if ai.failed > 0 {
+                            format!(", {} could not be summarised", with_thousands(ai.failed))
+                        } else {
+                            String::new()
+                        },
+                        if ai.paused { " (paused)" } else { "" }
+                    ));
+                    ui.end_row();
+                });
+            if let Some(p) = &ai.problem {
+                ui.colored_label(ui.visuals().warn_fg_color, p);
+            }
+            if ai.pictures_skipped {
+                ui.label(
+                    RichText::new(
+                        "This model did not accept pictures, so pictures are skipped for now.",
+                    )
+                    .weak(),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Change settings").clicked() {
+                    self.state.edit_ai();
+                }
+                if ui
+                    .button(if ai.paused {
+                        "Resume summaries"
+                    } else {
+                        "Pause summaries"
+                    })
+                    .clicked()
+                {
+                    self.state.toggle_ai_pause();
+                }
+                if ai.failed > 0 && ui.button("Try failed files again").clicked() {
+                    self.state.retry_ai();
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Turn off AI")
+                    .on_hover_text("Stop using the service and delete the saved key. Summaries already written are kept.")
+                    .clicked()
+                {
+                    self.state.remove_ai(false);
+                }
+                if ui
+                    .button("Turn off and delete summaries")
+                    .on_hover_text("Also delete every AI summary stored in the index.")
+                    .clicked()
+                {
+                    self.state.remove_ai(true);
+                }
+            });
+            return;
+        }
+        egui::Grid::new("ai_form")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Service URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.state.ai_input.base_url)
+                        .hint_text("https://api.openai.com/v1")
+                        .desired_width(320.0),
+                );
+                ui.end_row();
+                ui.label("Model");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.state.ai_input.model)
+                        .hint_text("gpt-4o-mini, llama3.2, qwen2.5…")
+                        .desired_width(320.0),
+                );
+                ui.end_row();
+                ui.label("API key (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.state.ai_input.api_key)
+                        .password(true)
+                        .hint_text("sk-…")
+                        .desired_width(320.0),
+                );
+                ui.end_row();
+            });
+        ui.label(
+            RichText::new(format!(
+                "{} The key is {}; it is never written to Trantor's index or files.",
+                ai_copy::KEY_HINT,
+                ai.key_storage
+            ))
+            .weak()
+            .small(),
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new(ai_copy::TEST_FIRST).weak());
+        ui.horizontal(|ui| {
+            let running = ai.test == AiTest::Running;
+            if ui
+                .add_enabled(!running, egui::Button::new("Test connection"))
+                .clicked()
+            {
+                self.state.test_ai();
+            }
+            let can_save = self.state.can_save_ai();
+            if ui
+                .add_enabled(
+                    can_save,
+                    egui::Button::new(RichText::new(ai_copy::SAVE_BUTTON).strong()),
+                )
+                .on_disabled_hover_text("Available after a successful test of these settings")
+                .clicked()
+            {
+                self.state.save_ai();
+            }
+            if self.state.ai_editing && ui.button("Cancel").clicked() {
+                self.state.cancel_ai_edit();
+            }
+        });
+        match &ai.test {
+            AiTest::Idle => {}
+            AiTest::Running => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Testing…");
+                });
+            }
+            AiTest::Passed(reply) => {
+                if self.state.ai_input_changed_since_test() {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "The settings changed since the test. Test again to save them.",
+                    );
+                } else {
+                    ui.colored_label(
+                        Color32::from_rgb(0x15, 0x80, 0x3D),
+                        format!("Connected. The model replied: \"{reply}\""),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Saving starts summarising your documents, PDFs, spreadsheets and \
+                             pictures in the background; their content is sent to this service.",
+                        )
+                        .color(PRIVACY_COLOR),
+                    );
+                }
+            }
+            AiTest::Failed(msg) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Test failed: {msg}"));
+            }
         }
     }
 
@@ -1578,6 +2014,35 @@ impl TrantorApp {
                 RichText::new(status)
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(text) = self.state.ai_status_text() {
+                    let label = if self.state.ai.paused {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    };
+                    if ui
+                        .small_button(label)
+                        .on_hover_text("Pause or resume AI summaries")
+                        .clicked()
+                    {
+                        self.state.toggle_ai_pause();
+                    }
+                    let color = if self.state.ai.problem.is_some() {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        AI_COLOR
+                    };
+                    ui.label(RichText::new(text).color(color))
+                        .on_hover_text(format!(
+                            "File content is sent to {} ({}) to write summaries; it can read what \
+                         is sent.",
+                            self.state.ai.host, self.state.ai.where_label
+                        ));
+                    if self.state.ai.working_on.is_some() && !self.state.ai.paused {
+                        ui.spinner();
+                    }
+                    ui.separator();
+                }
                 ui.label(
                     RichText::new(format!(
                         "{} files seen",
@@ -1662,6 +2127,11 @@ impl eframe::App for TrantorApp {
         }
         self.handle_keys(&ctx);
         self.update_facts(&ctx);
+        self.state.sync_summary(false);
+        if self.state.ai_busy() {
+            self.state.load_ai();
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("footer").show(ui, |ui| {
@@ -1707,7 +2177,11 @@ impl eframe::App for TrantorApp {
                 View::Dashboard => {
                     egui::ScrollArea::vertical().show(ui, |ui| self.dashboard(ui));
                 }
-                View::Category(_) | View::Search | View::Duplicates(_) => self.file_list(ui),
+                View::Search => {
+                    self.ai_answer(ui);
+                    self.file_list(ui);
+                }
+                View::Category(_) | View::Duplicates(_) => self.file_list(ui),
             }
         });
         self.folders_window(&ctx);

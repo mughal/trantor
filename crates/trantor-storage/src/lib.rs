@@ -22,6 +22,7 @@ pub mod paths;
 mod roots;
 mod search;
 mod store;
+mod summaries;
 mod vectors;
 
 pub use browse::{ListFilter, ListOrder};
@@ -30,6 +31,7 @@ pub use content::{ContentCounts, ContentInfo, ContentMeta, ExtractOutcome, NewEx
 pub use dupes::{DuplicatePage, DuplicateRow, HASHABLE_SKIP_REASONS};
 pub use files::{ScanSink, ScanTotals};
 pub use store::{Store, StoreOptions};
+pub use summaries::{ChunkMatch, StoredSummary, SummaryCounts, SummaryOutcome, SummaryScope};
 pub use trantor_domain::ports::{
     DiscoverySink, FileRepository, JobQueue, RootRepository, SearchRepository,
 };

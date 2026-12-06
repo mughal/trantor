@@ -112,7 +112,8 @@ capabilities via `cargo build -p trantor-app --no-default-features`.
 | `trantor-fs` | Folder scanner (ADR-0007 rules, resumable batches) | Phase 1 |
 | `trantor-embed` | Offline ONNX text embeddings (tract), built-in model catalog and verified download, own-model folders | Phase 3 |
 | `trantor-search` | Hybrid ranking (names first, then keyword + semantic fused with RRF) | Phase 3 |
-| `trantor-integrity`, `-vision`, `-llm` | Feature crates | Stubs |
+| `trantor-llm` | Optional OpenAI-compatible service: connection test, summaries, Ask AI with checked citations; key in Windows Credential Manager (ADR-0008) | Phase 7 |
+| `trantor-integrity`, `-vision` | Feature crates | Stubs |
 
 See [`docs/adr/0011-phase0-contracts.md`](docs/adr/0011-phase0-contracts.md) for the contract decisions.
 
