@@ -211,13 +211,28 @@ fn worker_loop(shared: &Shared) {
         }
         match shared.store.lease(&shared.owner, LEASE) {
             Ok(Some(job)) => run_job(shared, job),
-            Ok(None) => shared.sleep(Duration::from_secs(2)),
+            // No scan waiting: extract document text, a batch at a time so a
+            // new scan request or a pause is picked up quickly.
+            Ok(None) => match run_extraction(shared) {
+                Ok(n) if n > 0 => {}
+                Ok(_) => shared.sleep(Duration::from_secs(2)),
+                Err(e) => {
+                    set_error(shared, Some(e.to_string()));
+                    shared.sleep(Duration::from_secs(5));
+                }
+            },
             Err(e) => {
                 set_error(shared, Some(e.to_string()));
                 shared.sleep(Duration::from_secs(5));
             }
         }
     }
+}
+
+fn run_extraction(shared: &Shared) -> TrantorResult<u32> {
+    let stop = || shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire);
+    let report = crate::content::extract_batch(&shared.store, &CancelToken::new(), &stop)?;
+    Ok(report.processed())
 }
 
 fn set_error(shared: &Shared, e: Option<String>) {
@@ -367,6 +382,7 @@ impl AppCommands for LocalApp {
         let roots = store.roots()?;
         let cov = store.coverage(None)?;
         let jobs = store.job_counts()?;
+        let docs = store.content_counts(trantor_extract::SUPPORTED_EXTENSIONS)?;
         let scanning = self
             .shared
             .current
@@ -400,6 +416,9 @@ impl AppCommands for LocalApp {
                 0
             },
             last_error: self.last_error(),
+            documents_pending: docs.pending,
+            documents_indexed: docs.extracted,
+            documents_unreadable: docs.not_extracted,
         })
     }
 

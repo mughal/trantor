@@ -58,8 +58,9 @@ cargo run -p trantor-cli -- doctor                   # offline self-checks
 cargo run -p trantor-cli -- doctor --check-database  # also creates/migrates the per-user DB
 cargo run -p trantor-desktop                         # the app: pick folders, browse, search
 cargo run -p trantor-cli -- roots add D:\Work        # approve a folder (no scan yet)
-cargo run -p trantor-cli -- scan                     # scan all approved folders now
-cargo run -p trantor-cli -- search budget            # search file names in the index
+cargo run -p trantor-cli -- scan                     # scan all approved folders, then read document text
+cargo run -p trantor-cli -- search "pump pressure"   # search names, paths and document text
+cargo run -p trantor-cli -- search --names-only budget  # file names and paths only
 cargo run -p trantor-cli -- roots list               # folders and their state
 cargo run -p trantor-cli -- roots remove 1           # forget a folder (files untouched)
 ```
@@ -72,6 +73,13 @@ tile to list those files with a preview pane, or type in the search box.
 Scanning runs in the background and can be paused; the footer shows what it
 is doing and how many files it has seen.
 
+After a scan, the same background worker reads the text of documents (Word
+`.docx`/`.odt`, Excel `.xlsx`/`.xls`/`.ods`, PowerPoint `.pptx`/`.odp`, PDF,
+plain text, Markdown, CSV, HTML, `.eml`) so a search also finds words inside
+them, with a short excerpt and the page, slide or sheet it came from.
+Password-protected, damaged, scanned (image-only) and legacy `.doc`/`.ppt`
+files are still found by name and are counted as "could not be read".
+
 The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
 (override with `TRANTOR_DATA_DIR`). The core builds without optional
 capabilities via `cargo build -p trantor-app --no-default-features`.
@@ -82,10 +90,12 @@ capabilities via `cargo build -p trantor-app --no-default-features`.
 |---|---|---|
 | `trantor-domain` | Shared IDs, DTOs, errors, events, port traits | Phase 0 contract |
 | `trantor-app` | Command API (`LocalApp` over the real index, `MockApp` for UI tests), background indexer, first-run suggestions | Phase 1 |
-| `trantor-storage` | SQLite schema, repositories, filename search, browse queries (schema owner) | Phase 1 |
+| `trantor-storage` | SQLite schema, repositories, filename and content (FTS5) search, browse queries (schema owner) | Phase 2 content index |
+| `trantor-extract` | Text extraction with provenance: txt/md/csv/html/eml, docx/odt, pptx/odp, xlsx/xls/ods, PDF | Phase 2 |
 | `trantor-cli` | `trantor-cli` binary | `doctor`, `roots`, `scan`, `search` |
 | `trantor-desktop` | `trantor` GUI binary (egui) | Explorer-style window: folders, file-type dashboard, list + preview, search, pause/resume |
-| `trantor-fs`, `-extract`, `-search`, `-embed`, `-integrity`, `-vision`, `-llm` | Feature crates | Stubs |
+| `trantor-fs` | Folder scanner (ADR-0007 rules, resumable batches) | Phase 1 |
+| `trantor-search`, `-embed`, `-integrity`, `-vision`, `-llm` | Feature crates | Stubs |
 
 See [`docs/adr/0011-phase0-contracts.md`](docs/adr/0011-phase0-contracts.md) for the contract decisions.
 

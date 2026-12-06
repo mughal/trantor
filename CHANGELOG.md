@@ -5,6 +5,41 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — Phase 2 document text and content search
+- `trantor-extract`: real extractors for plain text/Markdown/CSV/`.eml`
+  (UTF-8, UTF-16, Windows-1252), HTML (visible text only), Word `.docx` and
+  `.odt` (body, footnotes, comments), PowerPoint `.pptx` and `.odp` (per
+  slide, with speaker notes), spreadsheets `.xlsx`/`.xlsm`/`.xlsb`/`.xls`/
+  `.ods` via calamine (per sheet, values only), and PDF via lopdf (per page).
+  Files are read once and SHA-256 hashed; ZIP entries, total expansion,
+  text size, cells and pages are bounded; parser panics become a per-file
+  `InvalidInput`; password-protected files are reported as `Encrypted`.
+  Macros, scripts and embedded objects are never opened. Deterministic
+  chunker (~1,200 bytes, never across pages/slides/sheets) with provenance.
+  Also returns page, slide and sheet counts, word count and title.
+- `trantor-storage` migration `0003_content_index`: `extraction_runs`,
+  `chunks` (with `text_hash` for future embeddings) and `fts_chunks`
+  (FTS5 `unicode61`, diacritics folded). Triggers drop a file's text as soon
+  as a rescan sees it changed or it becomes excluded, and with its root.
+  New repository methods: `pending_extraction`, `save_extraction` (refuses
+  stale saves when the file changed while being read), `mark_extraction`,
+  `requeue_extraction`, `content_counts`, `content_info`, `file_chunks`.
+- Search: every mode except `Filename` now also matches document text.
+  Order is exact name, name, content (best BM25 chunk per file), then
+  path-only. Content hits carry an excerpt and page/slide/sheet provenance;
+  the last word matches as a prefix; FTS syntax in queries is treated as
+  text. `index_incomplete` is also true while documents await extraction.
+- `trantor-app`: the background indexer extracts waiting documents in
+  batches of 32 whenever no scan is queued (pause and shutdown respected
+  between files). `IndexHealth` gains `documents_pending`,
+  `documents_indexed` and `documents_unreadable`.
+- CLI: `scan` also reads document text (`--no-content` to skip); `search`
+  searches content by default and prints excerpts (`--names-only` for the
+  old behaviour).
+
+Migration: databases at schema v2 upgrade to v3 automatically; existing
+documents are queued for extraction on the next run.
+
 ### Added — Phase 1 app and filename search
 - `trantor-app`: `LocalApp`, the real `AppCommands` over the on-disk index,
   with a background indexer that runs durable `ScanRoot` jobs, resumes

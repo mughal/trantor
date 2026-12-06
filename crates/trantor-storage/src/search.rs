@@ -1,4 +1,9 @@
-//! Filename / path search (Phase 1, UC-01): the [`SearchRepository`] port.
+//! Filename / path search (Phase 1, UC-01) and document content search
+//! (Phase 2, UC-02): the [`SearchRepository`] port.
+//!
+//! [`SearchMode::Filename`] searches names and paths only. Every other mode
+//! also searches extracted document text through `fts_chunks`; semantic
+//! retrieval is layered on top by the app when a model is available.
 //!
 //! Every whitespace-separated term must occur (case-insensitively, as a
 //! substring) in the file's root-relative path. Terms of three or more
@@ -8,8 +13,9 @@
 //! files can never leak through a later UI step.
 //!
 //! Ranking: exact file name (with or without extension), then name match,
-//! then path-only match; ties break on shorter name, then path, then id, so
-//! pagination is stable.
+//! then content match (best BM25 chunk per file), then path-only match; ties
+//! break on BM25, shorter name, then path, then id, so pagination is stable.
+//! Content hits carry a short excerpt and the page/slide/sheet it came from.
 
 use crate::clock::timestamp_to_ns;
 use crate::codec::u64_col;
@@ -17,20 +23,28 @@ use crate::files::{FILE_COLUMN_COUNT, FILE_COLUMNS, row_to_file};
 use crate::paths::normalize_key;
 use crate::store::Store;
 use crate::to_err;
+use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 use trantor_domain::ports::SearchRepository;
 use trantor_domain::{
-    CancelToken, MatchKind, SearchHit, SearchMode, SearchPage, SearchRequest, TrantorResult,
+    CancelToken, ChunkId, MatchKind, Provenance, SearchHit, SearchMode, SearchPage, SearchRequest,
+    TrantorResult,
 };
 
 /// Trigram FTS needs at least three characters per term.
 const MIN_FTS_TERM_CHARS: usize = 3;
 
 struct Query {
-    where_sql: String,
-    params: Vec<Value>,
+    /// Root, state and metadata filters (shared by name and content paths).
+    filter_sql: String,
+    filter_params: Vec<Value>,
+    /// Name/path match conditions.
+    name_sql: String,
+    name_params: Vec<Value>,
     rank_sql: String,
     rank_params: Vec<Value>,
+    /// FTS5 query for document text, if the query has any word.
+    content_match: Option<String>,
 }
 
 fn fts_phrase(term: &str) -> String {
@@ -77,6 +91,8 @@ fn build(request: &SearchRequest) -> TrantorResult<Query> {
         conds.push("f.size <= ?".into());
         params.push(Value::Integer(u64_col(n)?));
     }
+    let filter_count = conds.len();
+    let filter_params_len = params.len();
     let fts: Vec<String> = terms
         .iter()
         .filter(|t| t.chars().count() >= MIN_FTS_TERM_CHARS)
@@ -112,12 +128,46 @@ fn build(request: &SearchRequest) -> TrantorResult<Query> {
              AND instr(substr(f.name_key, length(?) + 2), '.') = 0) THEN 0 \
          WHEN {name_terms} THEN 1 ELSE 2 END"
     );
+    let name_conds = conds.split_off(filter_count);
+    let name_params = params.split_off(filter_params_len);
     Ok(Query {
-        where_sql: conds.join(" AND "),
-        params,
+        filter_sql: conds.join(" AND "),
+        filter_params: params,
+        name_sql: if name_conds.is_empty() {
+            "1".into()
+        } else {
+            name_conds.join(" AND ")
+        },
+        name_params,
         rank_sql,
         rank_params,
+        content_match: content_match(&folded),
     })
+}
+
+/// FTS5 query for document text: every word must occur (AND); the last
+/// word also matches as a prefix so results follow typing. Words are
+/// quoted, so FTS operators typed by the user are treated as text.
+fn content_match(folded: &str) -> Option<String> {
+    let words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let last = words.len().checked_sub(1)?;
+    Some(
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if i == last && w.chars().count() >= 2 {
+                    format!("\"{w}\"*")
+                } else {
+                    format!("\"{w}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 impl SearchRepository for Store {
@@ -125,17 +175,60 @@ impl SearchRepository for Store {
         request.validate()?;
         cancel.check()?;
         let q = build(request)?;
+        let with_content = request.mode != SearchMode::Filename && q.content_match.is_some();
+        let content_cte = if with_content {
+            format!(
+                "SELECT f.id AS fid, 2 AS tier, c.id AS chunk_id, min(m.bm) AS bm \
+                 FROM fts_m m JOIN chunks c ON c.id = m.cid \
+                 JOIN extraction_runs er ON er.id = c.extraction_run_id \
+                 JOIN files f ON f.id = er.file_id JOIN roots r ON r.id = f.root_id \
+                 WHERE {filter} GROUP BY f.id",
+                filter = q.filter_sql
+            )
+        } else {
+            "SELECT NULL AS fid, 2 AS tier, NULL AS chunk_id, 0.0 AS bm WHERE 0".to_owned()
+        };
+        // Tiers: 0 exact name, 1 name, 2 content, 3 path only.
+        let cte = format!(
+            "WITH {fts_cte} name_hits AS ( \
+               SELECT f.id AS fid, {rank} AS tier, NULL AS chunk_id, 0.0 AS bm \
+               FROM files f JOIN roots r ON r.id = f.root_id WHERE {filter} AND {name}), \
+             content_hits AS ({content_cte}), \
+             hits AS ( \
+               SELECT fid, CASE WHEN tier = 2 THEN 3 ELSE tier END AS tier, chunk_id, bm \
+               FROM name_hits WHERE tier < 2 OR fid NOT IN (SELECT fid FROM content_hits) \
+               UNION ALL \
+               SELECT fid, tier, chunk_id, bm FROM content_hits \
+               WHERE fid NOT IN (SELECT fid FROM name_hits WHERE tier < 2))",
+            rank = q.rank_sql,
+            filter = q.filter_sql,
+            name = q.name_sql,
+            // Materialised so bm25() runs in the FTS query itself.
+            fts_cte = if with_content {
+                "fts_m AS MATERIALIZED (SELECT rowid AS cid, bm25(fts_chunks) AS bm \
+                 FROM fts_chunks WHERE fts_chunks MATCH ?),"
+            } else {
+                ""
+            },
+        );
+        let mut cte_params = Vec::new();
+        if with_content {
+            cte_params.push(Value::Text(q.content_match.clone().unwrap_or_default()));
+        }
+        cte_params.extend(q.rank_params.iter().cloned());
+        cte_params.extend(q.filter_params.iter().cloned());
+        cte_params.extend(q.name_params.iter().cloned());
+        if with_content {
+            cte_params.extend(q.filter_params.iter().cloned());
+        }
+
         let (hits, total, index_incomplete) = self.read(|conn| {
             let sql = format!(
-                "SELECT {FILE_COLUMNS}, f.name, {rank} AS rank \
-                 FROM files f JOIN roots r ON r.id = f.root_id \
-                 WHERE {where_sql} \
-                 ORDER BY rank, length(f.name_key), f.rel_key, f.id LIMIT ? OFFSET ?",
-                rank = q.rank_sql,
-                where_sql = q.where_sql,
+                "{cte} SELECT {FILE_COLUMNS}, f.name, h.tier, h.chunk_id \
+                 FROM hits h JOIN files f ON f.id = h.fid JOIN roots r ON r.id = f.root_id \
+                 ORDER BY h.tier, h.bm, length(f.name_key), f.rel_key, f.id LIMIT ? OFFSET ?"
             );
-            let mut params = q.rank_params.clone();
-            params.extend(q.params.iter().cloned());
+            let mut params = cte_params.clone();
             params.push(Value::Integer(i64::from(request.limit)));
             params.push(Value::Integer(i64::from(request.offset)));
             let mut stmt = conn.prepare_cached(&sql).map_err(to_err)?;
@@ -146,10 +239,12 @@ impl SearchRepository for Store {
             while let Some(row) = rows.next().map_err(to_err)? {
                 let file = row_to_file(row)?;
                 let name: String = row.get(FILE_COLUMN_COUNT).map_err(to_err)?;
-                let rank: i64 = row.get(FILE_COLUMN_COUNT + 1).map_err(to_err)?;
-                let (match_kind, score) = match rank {
+                let tier: i64 = row.get(FILE_COLUMN_COUNT + 1).map_err(to_err)?;
+                let chunk: Option<i64> = row.get(FILE_COLUMN_COUNT + 2).map_err(to_err)?;
+                let (match_kind, score) = match tier {
                     0 => (MatchKind::ExactFilename, 1.0),
                     1 => (MatchKind::Filename, 0.7),
+                    2 => (MatchKind::Content, 0.55),
                     _ => (MatchKind::Path, 0.4),
                 };
                 hits.push(SearchHit {
@@ -163,49 +258,117 @@ impl SearchRepository for Store {
                     state: file.state,
                     match_kind,
                     score,
-                    chunk_id: None,
+                    chunk_id: chunk.map(ChunkId),
                     excerpt: None,
                     provenance: None,
                 });
             }
             cancel.check()?;
+            if let Some(m) = q.content_match.as_deref().filter(|_| with_content) {
+                for hit in hits.iter_mut().filter(|h| h.chunk_id.is_some()) {
+                    let (excerpt, provenance) = excerpt(conn, m, hit.chunk_id.map_or(0, |c| c.0))?;
+                    hit.excerpt = excerpt;
+                    hit.provenance = provenance;
+                }
+            }
 
             let total: i64 = conn
-                .prepare_cached(&format!(
-                    "SELECT COUNT(*) FROM files f JOIN roots r ON r.id = f.root_id WHERE {}",
-                    q.where_sql
-                ))
+                .prepare_cached(&format!("{cte} SELECT COUNT(*) FROM hits"))
                 .map_err(to_err)?
-                .query_row(rusqlite::params_from_iter(q.params.iter()), |r| r.get(0))
+                .query_row(rusqlite::params_from_iter(cte_params.iter()), |r| r.get(0))
                 .map_err(to_err)?;
 
             // Results are incomplete while any root in scope has never
-            // finished a scan or has one in progress.
+            // finished a scan or has one in progress, or (for content
+            // search) documents are still waiting for extraction.
             let roots = &request.filters.roots;
             let scope = if roots.is_empty() {
                 String::new()
             } else {
                 format!(" AND id IN ({})", vec!["?"; roots.len()].join(", "))
             };
+            let file_scope = scope.replace(" AND id IN", " AND f.root_id IN");
+            let pending = if with_content {
+                format!(
+                    " OR EXISTS (SELECT 1 FROM files f WHERE f.extract_status = 'pending' \
+                     AND f.skip_reason IS NULL AND f.state = 'present' \
+                     AND f.ext IN ({exts}){file_scope})",
+                    exts = CONTENT_EXTENSIONS_SQL
+                )
+            } else {
+                String::new()
+            };
+            let mut scope_params: Vec<i64> = roots.iter().map(|r| r.0).collect();
+            if with_content {
+                scope_params.extend(roots.iter().map(|r| r.0));
+            }
             let incomplete: bool = conn
                 .prepare_cached(&format!(
                     "SELECT EXISTS (SELECT 1 FROM roots WHERE \
                      (state IN ('not_scanned', 'scanning') \
-                      OR last_complete_generation < scan_generation){scope})"
+                      OR last_complete_generation < scan_generation){scope}){pending}"
                 ))
                 .map_err(to_err)?
-                .query_row(rusqlite::params_from_iter(roots.iter().map(|r| r.0)), |r| {
-                    r.get(0)
-                })
+                .query_row(rusqlite::params_from_iter(scope_params), |r| r.get(0))
                 .map_err(to_err)?;
             Ok((hits, total, incomplete))
         })?;
         Ok(SearchPage {
             hits,
             total: u64::try_from(total).ok(),
-            // Content and semantic search arrive in Phases 2 and 3.
-            mode_used: SearchMode::Filename,
+            // Semantic retrieval is merged in by the app when available.
+            mode_used: if with_content {
+                SearchMode::Keyword
+            } else {
+                SearchMode::Filename
+            },
             index_incomplete,
         })
     }
+}
+
+/// Extensions the content extractor reads, as an SQL list (kept in step
+/// with `trantor_extract::SUPPORTED_EXTENSIONS`; storage does not depend
+/// on the extractor crate).
+const CONTENT_EXTENSIONS_SQL: &str = "'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'eml', \
+    'json', 'xml', 'html', 'htm', 'docx', 'docm', 'pptx', 'pptm', 'odt', 'odp', 'xlsx', \
+    'xlsm', 'xlsb', 'xls', 'ods', 'pdf'";
+
+/// Short highlighted-free excerpt around the match in one chunk, plus where
+/// the chunk sits in its document.
+fn excerpt(
+    conn: &rusqlite::Connection,
+    fts_query: &str,
+    chunk: i64,
+) -> TrantorResult<(Option<String>, Option<Provenance>)> {
+    let row = conn
+        .prepare_cached(
+            "SELECT snippet(fts_chunks, 0, '', '', '…', 24), c.byte_start, c.byte_end, \
+             c.page, c.slide, c.sheet FROM fts_chunks JOIN chunks c ON c.id = fts_chunks.rowid \
+             WHERE fts_chunks MATCH ?1 AND fts_chunks.rowid = ?2",
+        )
+        .map_err(to_err)?
+        .query_row(rusqlite::params![fts_query, chunk], |r| {
+            let start: i64 = r.get(1)?;
+            let end: i64 = r.get(2)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                Provenance {
+                    byte_start: start.max(0) as u64,
+                    byte_end: end.max(0) as u64,
+                    page: r.get(3)?,
+                    slide: r.get(4)?,
+                    sheet: r.get(5)?,
+                },
+            ))
+        })
+        .optional()
+        .map_err(to_err)?;
+    Ok(match row {
+        Some((text, prov)) => {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            (Some(text).filter(|t| !t.is_empty()), Some(prov))
+        }
+        None => (None, None),
+    })
 }

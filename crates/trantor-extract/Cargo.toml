@@ -9,6 +9,15 @@ repository.workspace = true
 
 [dependencies]
 trantor-domain.workspace = true
+zip.workspace = true
+lopdf.workspace = true
+quick-xml.workspace = true
+calamine.workspace = true
+encoding_rs.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

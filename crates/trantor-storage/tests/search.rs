@@ -41,9 +41,9 @@ fn ranks_exact_then_name_then_path() {
         "finance/budget.xlsx",
         "old/budget",
     ]);
-    let page = store
-        .find(&SearchRequest::new("Budget"), &CancelToken::new())
-        .expect("search");
+    let mut request = SearchRequest::new("Budget");
+    request.mode = SearchMode::Filename;
+    let page = store.find(&request, &CancelToken::new()).expect("search");
     let got: Vec<_> = page
         .hits
         .iter()

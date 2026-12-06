@@ -29,6 +29,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0002_core_index",
         sql: include_str!("../migrations/0002_core_index.sql"),
     },
+    Migration {
+        version: 3,
+        name: "0003_content_index",
+        sql: include_str!("../migrations/0003_content_index.sql"),
+    },
 ];
 
 /// Highest schema version this build knows.

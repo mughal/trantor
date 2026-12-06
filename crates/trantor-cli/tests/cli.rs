@@ -51,7 +51,11 @@ fn add_scan_search_list_remove() {
     let files = tempfile::tempdir().expect("files");
     std::fs::create_dir_all(files.path().join("finance")).expect("mkdir");
     std::fs::write(files.path().join("finance/budget_final2.xlsx"), b"x").expect("write");
-    std::fs::write(files.path().join("notes.txt"), b"x").expect("write");
+    std::fs::write(
+        files.path().join("notes.txt"),
+        b"Reservoir inspection is due in March.",
+    )
+    .expect("write");
     let root = files.path().to_str().expect("utf8");
 
     let out = run_ok(data.path(), &["roots", "add", root]);
@@ -62,9 +66,18 @@ fn add_scan_search_list_remove() {
 
     let out = run_ok(data.path(), &["scan"]);
     assert!(out.contains("2 files seen"), "{out}");
+    assert!(
+        out.contains("documents: 1 read, 1 could not be read"),
+        "{out}"
+    );
     let out = run_ok(data.path(), &["search", "budget"]);
     assert!(out.contains("budget_final2.xlsx"), "{out}");
     assert!(out.contains("1 of 1"), "{out}");
+    let out = run_ok(data.path(), &["search", "reservoir inspection"]);
+    assert!(out.contains("notes.txt"), "{out}");
+    assert!(out.contains("Reservoir inspection is due"), "{out}");
+    let out = run_ok(data.path(), &["search", "--names-only", "reservoir"]);
+    assert!(out.contains("0 of 0"), "{out}");
 
     let out = run_ok(data.path(), &["roots", "list"]);
     assert!(out.contains("idle"), "{out}");

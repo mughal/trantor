@@ -6,6 +6,7 @@
 //! implementation over synthetic data, kept for UI tests.
 
 pub mod browse;
+pub mod content;
 pub mod local;
 pub mod mock;
 pub mod paths;
@@ -42,6 +43,13 @@ pub struct IndexHealth {
     pub scan_discovered: u64,
     /// Last background indexing error, shown on the health panel.
     pub last_error: Option<String>,
+    /// Documents (Word, Excel, PDF, text...) waiting for text extraction.
+    pub documents_pending: u64,
+    /// Documents whose text is searchable.
+    pub documents_indexed: u64,
+    /// Documents whose text could not be read (password, unsupported
+    /// format, damaged, too large); still found by name.
+    pub documents_unreadable: u64,
 }
 
 impl IndexHealth {
@@ -50,6 +58,7 @@ impl IndexHealth {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.queued == 0
+            && self.documents_pending == 0
             && self.failed == 0
             && self.stale == 0
             && self.inaccessible == 0

@@ -42,15 +42,21 @@ enum Command {
         #[command(subcommand)]
         command: RootsCommand,
     },
-    /// Scan a folder now (all folders if no id is given). Resumes an
-    /// interrupted scan.
+    /// Scan a folder now (all folders if no id is given), then read the
+    /// text of new or changed documents. Resumes an interrupted scan.
     Scan {
         /// Root id from `roots list`.
         root: Option<i64>,
+        /// Only record files; skip reading document text.
+        #[arg(long)]
+        no_content: bool,
     },
-    /// Search file names and paths in the index.
+    /// Search file names, paths and document text in the index.
     Search {
         query: String,
+        /// Match file names and paths only, not document text.
+        #[arg(long)]
+        names_only: bool,
         #[arg(long, default_value_t = 20)]
         limit: u32,
         /// Restrict to one root id.
@@ -106,13 +112,14 @@ fn run(app: &LocalApp, command: Command) -> TrantorResult<ExitCode> {
     match command {
         Command::Doctor { .. } => unreachable!("handled in main"),
         Command::Roots { command } => roots(app, command),
-        Command::Scan { root } => scan(app, root),
+        Command::Scan { root, no_content } => scan(app, root, !no_content),
         Command::Search {
             query,
+            names_only,
             limit,
             root,
             all,
-        } => search(app, &query, limit, root, all),
+        } => search(app, &query, names_only, limit, root, all),
     }
 }
 
@@ -145,7 +152,7 @@ fn roots(app: &LocalApp, command: RootsCommand) -> TrantorResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn scan(app: &LocalApp, root: Option<i64>) -> TrantorResult<ExitCode> {
+fn scan(app: &LocalApp, root: Option<i64>, content: bool) -> TrantorResult<ExitCode> {
     let ids: Vec<RootId> = match root {
         Some(id) => vec![RootId(id)],
         None => app.roots()?.into_iter().map(|r| r.id).collect(),
@@ -177,6 +184,9 @@ fn scan(app: &LocalApp, root: Option<i64>) -> TrantorResult<ExitCode> {
             }
         }
     }
+    if content {
+        extract_all(app)?;
+    }
     Ok(if failed {
         ExitCode::FAILURE
     } else {
@@ -184,15 +194,37 @@ fn scan(app: &LocalApp, root: Option<i64>) -> TrantorResult<ExitCode> {
     })
 }
 
+/// Read the text of every document waiting for extraction.
+fn extract_all(app: &LocalApp) -> TrantorResult<()> {
+    let (mut ok, mut not) = (0u64, 0u64);
+    loop {
+        let r = trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false)?;
+        if r.processed() == 0 {
+            break;
+        }
+        ok += u64::from(r.extracted);
+        not += u64::from(r.not_extracted);
+        eprint!("\r  {ok} documents read");
+    }
+    if ok + not > 0 {
+        eprintln!();
+        println!("documents: {ok} read, {not} could not be read (still found by name)");
+    }
+    Ok(())
+}
+
 fn search(
     app: &LocalApp,
     query: &str,
+    names_only: bool,
     limit: u32,
     root: Option<i64>,
     all: bool,
 ) -> TrantorResult<ExitCode> {
     let mut request = SearchRequest::new(query);
-    request.mode = SearchMode::Filename;
+    if names_only {
+        request.mode = SearchMode::Filename;
+    }
     request.limit = limit;
     request.filters.include_non_present = all;
     if let Some(r) = root {
@@ -208,13 +240,25 @@ fn search(
             FileState::Unreadable => " [unreadable]",
         };
         println!("{}{tag}", hit.path.display());
+        if let Some(e) = &hit.excerpt {
+            let at = hit.provenance.as_ref().and_then(|p| {
+                p.page
+                    .map(|n| format!("page {n}"))
+                    .or_else(|| p.slide.map(|n| format!("slide {n}")))
+                    .or_else(|| p.sheet.as_ref().map(|s| format!("sheet {s}")))
+            });
+            match at {
+                Some(at) => println!("    {at}: {e}"),
+                None => println!("    {e}"),
+            }
+        }
     }
     println!(
         "{} of {} result(s){}",
         page.hits.len(),
         page.total.unwrap_or(0),
         if page.index_incomplete {
-            " (index incomplete: some folders are still being scanned)"
+            " (index incomplete: some folders or documents are still being indexed)"
         } else {
             ""
         }

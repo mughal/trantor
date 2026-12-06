@@ -61,6 +61,17 @@ fn add_scan_search_and_browse() {
         report.summary.discovered, 7,
         "node_modules and vault skipped"
     );
+    // Documents are waiting for text extraction until a batch runs; the
+    // synthetic Office/PDF files are not valid and end up "failed".
+    assert!(
+        app.search(&SearchRequest::new("budget_final2"))
+            .expect("search")
+            .index_incomplete
+    );
+    let batch = trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false)
+        .expect("extract");
+    assert_eq!((batch.extracted, batch.not_extracted), (0, 4));
+    assert_eq!(app.index_health().expect("health").documents_unreadable, 4);
 
     let page = app
         .search(&SearchRequest::new("budget_final2"))
@@ -263,4 +274,42 @@ fn own_data_directory_is_never_indexed() {
             .hits
             .is_empty()
     );
+}
+
+#[test]
+fn document_text_becomes_searchable_in_background() {
+    let files = tempfile::tempdir().expect("files");
+    std::fs::create_dir_all(files.path().join("ops")).expect("mkdir");
+    std::fs::write(
+        files.path().join("ops/minutes.txt"),
+        "The board approved the reservoir upgrade budget.",
+    )
+    .expect("write");
+    std::fs::write(files.path().join("ops/legacy.doc"), b"\xD0\xCF\x11\xE0old").expect("write");
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), true);
+    let root = app.add_root(files.path()).expect("add");
+    app.request_rescan(root.id).expect("rescan");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let page = loop {
+        let page = app
+            .search(&SearchRequest::new("reservoir upgrade"))
+            .expect("search");
+        if !page.hits.is_empty() || Instant::now() > deadline {
+            break page;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(page.hits.len(), 1, "content hit expected");
+    let hit = &page.hits[0];
+    assert_eq!(hit.match_kind, MatchKind::Content);
+    assert!(
+        hit.excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("reservoir"))
+    );
+    let health = app.index_health().expect("health");
+    assert_eq!(health.documents_indexed, 1);
+    assert_eq!(health.documents_pending, 0);
 }
