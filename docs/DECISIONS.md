@@ -6,7 +6,7 @@ Each nontrivial decision gets `docs/adr/NNNN-short-name.md` with: Status / Conte
 |---|---|---|
 | [0001](adr/0001-native-gui-toolkit.md) | Accepted | Rust native UI (`egui/eframe`) and accessibility check |
 | [0002](adr/0002-sqlite-schema-and-vector-adapter.md) | Accepted | SQLite schema, transaction pattern and vector adapter |
-| [0003](adr/0003-windows-change-detection.md) | Proposed | Windows change detection: watcher + reconcile, USN journal later |
+| [0003](adr/0003-windows-change-detection.md) | Proposed | Windows change detection: background tray app, watcher + targeted catch-up, content profile |
 | 0004 | Proposed | Embedding model licensing/versioning and ONNX Runtime packaging |
 | 0005 | Proposed | File parser isolation and supported formats |
 | 0006 | Proposed | Privacy classifications and outbound LLM evidence consent |
