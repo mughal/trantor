@@ -314,11 +314,17 @@ impl<A: AppCommands> DesktopState<A> {
                 SemanticState::Ready => {
                     self.awaiting_model = false;
                     self.model_ready_note = true;
+                    // Get out of the way: the status bar takes it from here.
+                    self.offer_open = false;
+                    self.set_notice(semantic_copy::READY_NOTICE);
                 }
                 SemanticState::Failed(_) | SemanticState::Off | SemanticState::Unavailable => {
                     self.awaiting_model = false;
                 }
-                SemanticState::Downloading { .. } | SemanticState::Loading => {}
+                // Download finished; loading waits for document reading and
+                // can take a while, so the status bar shows it instead.
+                SemanticState::Loading => self.offer_open = false,
+                SemanticState::Downloading { .. } => {}
             }
         }
     }
@@ -813,15 +819,6 @@ impl<A: AppCommands> DesktopState<A> {
                 self.health.scan_discovered
             );
         }
-        if let SemanticState::Downloading { done, total } = self.semantic.state {
-            return format!(
-                "Downloading search model: {}",
-                download_progress(done, total)
-            );
-        }
-        if self.semantic.state == SemanticState::Loading {
-            return "Loading search model".into();
-        }
         if self.health.documents_pending > 0 {
             return format!(
                 "Reading documents: {} waiting",
@@ -831,17 +828,40 @@ impl<A: AppCommands> DesktopState<A> {
         if self.health.queued > 0 {
             return format!("{} folder scan(s) waiting", self.health.queued);
         }
-        if self.semantic.state == SemanticState::Ready && self.semantic.pending > 0 {
-            return format!(
-                "Reading documents for meaning: {} left",
-                self.semantic.pending
-            );
-        }
         if self.roots.is_empty() {
             "Choose folders to index".into()
         } else {
             "Index up to date".into()
         }
+    }
+
+    /// Search-by-meaning state for the right side of the status bar, and
+    /// whether work is under way (for a spinner). `None` when this build
+    /// has no semantic search.
+    pub fn semantic_badge(&self) -> Option<(String, bool)> {
+        let s = &self.semantic;
+        let (text, busy) = match &s.state {
+            SemanticState::Unavailable => return None,
+            SemanticState::Off => ("Search by meaning: off".to_owned(), false),
+            SemanticState::Downloading { done, total } => (
+                format!(
+                    "Search by meaning: downloading {}",
+                    download_progress(*done, *total)
+                ),
+                true,
+            ),
+            SemanticState::Loading => ("Search by meaning: getting ready".to_owned(), true),
+            SemanticState::Failed(_) => {
+                ("Search by meaning: problem, see Settings".to_owned(), false)
+            }
+            SemanticState::Ready if s.pending > 0 => {
+                let total = s.pending + s.embedded;
+                let pct = (s.embedded * 100).checked_div(total).unwrap_or(0);
+                (format!("Search by meaning: indexing {pct}%"), true)
+            }
+            SemanticState::Ready => ("Search by meaning: ready".to_owned(), false),
+        };
+        Some((text, busy))
     }
 }
 
@@ -1104,23 +1124,46 @@ mod tests {
             s.semantic.state,
             SemanticState::Downloading { .. }
         ));
-        assert_eq!(s.status_text(), "Downloading search model: 0 of 134 MB");
+        assert_eq!(
+            s.semantic_badge(),
+            Some(("Search by meaning: downloading 0 of 134 MB".into(), true))
+        );
+        assert!(s.offer_open, "the offer shows the download");
         s.app().set(|st| st.state = SemanticState::Loading);
         s.refresh();
-        assert_eq!(s.status_text(), "Loading search model");
+        assert!(!s.offer_open, "the offer closes once the download is done");
+        assert_eq!(
+            s.semantic_badge(),
+            Some(("Search by meaning: getting ready".into(), true))
+        );
         assert!(!s.model_ready_note);
         s.app().set(|st| {
             st.state = SemanticState::Ready;
+            st.embedded = 58;
             st.pending = 42;
         });
         s.refresh();
         assert!(s.model_ready_note);
-        // Folder scans come first; once they are done the backlog shows.
-        s.health.queued = 0;
-        s.health.documents_pending = 0;
-        assert_eq!(s.status_text(), "Reading documents for meaning: 42 left");
+        assert_eq!(s.status_text(), semantic_copy::READY_NOTICE);
+        assert_eq!(
+            s.semantic_badge(),
+            Some(("Search by meaning: indexing 58%".into(), true))
+        );
+        s.app().set(|st| {
+            st.embedded = 100;
+            st.pending = 0;
+        });
+        s.refresh();
+        assert_eq!(
+            s.semantic_badge(),
+            Some(("Search by meaning: ready".into(), false))
+        );
         s.disable_semantic();
         assert_eq!(s.semantic.state, SemanticState::Off);
+        assert_eq!(
+            s.semantic_badge(),
+            Some(("Search by meaning: off".into(), false))
+        );
     }
 
     #[test]
@@ -1153,5 +1196,6 @@ mod tests {
         let s = state();
         assert!(!s.offer_open);
         assert_eq!(s.semantic.state, SemanticState::Unavailable);
+        assert_eq!(s.semantic_badge(), None);
     }
 }

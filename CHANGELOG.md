@@ -30,6 +30,11 @@ below `0.1.0` carry no compatibility promise.
   `doctor` reports the sqlite-vec version.
 - Test fixture: a 1 KB synthetic ONNX model (`tests/fixtures/tiny-embed-model`)
   so CI covers the whole semantic pipeline without downloads.
+- Desktop: the search-model window closes itself once the download is done
+  (or on "Keep downloading in the background"), so the app is usable right
+  away. The status bar shows search by meaning on the right: downloading,
+  getting ready, indexing N%, ready, off or problem; clicking it opens
+  Settings. A short notice says when it is ready.
 
 ### Added — Apache-2.0 licence
 - The source is now licensed under the Apache License, Version 2.0

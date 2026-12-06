@@ -1376,9 +1376,14 @@ impl TrantorApp {
                         .text(download_progress(done, total))
                         .desired_width(360.0),
                 );
-                if ui.button("Cancel").clicked() {
-                    self.state.cancel_download();
-                }
+                ui.horizontal(|ui| {
+                    if in_offer && ui.button(semantic_copy::BACKGROUND_BUTTON).clicked() {
+                        self.state.close_offer();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.state.cancel_download();
+                    }
+                });
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
                 true
             }
@@ -1441,11 +1446,7 @@ impl TrantorApp {
                 ui.label(RichText::new(semantic_copy::WHY_SEPARATE).weak());
                 ui.add_space(10.0);
                 if self.model_progress(ui, true) {
-                    if self.state.semantic.state == SemanticState::Ready
-                        && ui.button("OK").clicked()
-                    {
-                        close = true;
-                    }
+                    // Progress drawn; the window closes itself when done.
                 } else if self.state.semantic.state == SemanticState::Ready {
                     close = true;
                 } else {
@@ -1567,12 +1568,7 @@ impl TrantorApp {
     fn footer(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let status = self.state.status_text();
-            if self.state.health.scanning.is_some()
-                || matches!(
-                    self.state.semantic.state,
-                    SemanticState::Downloading { .. } | SemanticState::Loading
-                )
-            {
+            if self.state.health.scanning.is_some() {
                 ui.spinner();
             }
             let warn = self.state.health.last_error.is_some();
@@ -1595,6 +1591,20 @@ impl TrantorApp {
                     self.state.roots.len(),
                     if self.state.roots.len() == 1 { "" } else { "s" }
                 ));
+                if let Some((text, busy)) = self.state.semantic_badge() {
+                    ui.separator();
+                    let clicked = ui
+                        .add(egui::Label::new(text).sense(egui::Sense::click()))
+                        .on_hover_text("Open semantic search settings")
+                        .clicked();
+                    if busy {
+                        ui.spinner();
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    }
+                    if clicked {
+                        self.state.open_settings();
+                    }
+                }
             });
         });
     }

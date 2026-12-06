@@ -137,6 +137,9 @@ meaning in the background; results get better as it goes. You can keep searching
 meanwhile.";
     pub const SETTINGS_HINT: &str = "You can download it later from Settings, \
 Semantic search.";
+    pub const BACKGROUND_BUTTON: &str = "Keep downloading in the background";
+    pub const READY_NOTICE: &str = "Search by meaning is ready. New and changed files \
+are added to it automatically.";
 }
 
 /// Commands the UI and CLI may issue. Implementations must never block the
