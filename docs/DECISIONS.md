@@ -4,13 +4,13 @@ Each nontrivial decision gets `docs/adr/NNNN-short-name.md` with: Status / Conte
 
 | ADR | Status | Decision required |
 |---|---|---|
-| 0001 | Proposed | Rust native UI (`egui/eframe`) and accessibility check |
-| 0002 | Proposed | SQLite schema, transaction pattern and vector adapter |
+| [0001](adr/0001-native-gui-toolkit.md) | Proposed | Rust native UI (`egui/eframe`) and accessibility check |
+| [0002](adr/0002-sqlite-schema-and-vector-adapter.md) | Proposed | SQLite schema, transaction pattern and vector adapter |
 | 0003 | Proposed | Windows filesystem monitoring backends (watcher + USN fallback) |
 | 0004 | Proposed | Embedding model licensing/versioning and ONNX Runtime packaging |
 | 0005 | Proposed | File parser isolation and supported formats |
 | 0006 | Proposed | Privacy classifications and outbound LLM evidence consent |
-| 0007 | Proposed | Default roots/exclusions/symlink and offline-volume semantics |
+| [0007](adr/0007-roots-exclusions-offline-volumes.md) | Proposed | Default roots/exclusions/symlink and offline-volume semantics |
 | 0008 | Proposed | Windows portable ZIP vs optional installer and signing |
 | 0009 | Proposed | OCR and optional model distribution policy |
 | 0010 | Proposed | Reverse-image match classification and threshold calibration |
