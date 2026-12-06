@@ -16,3 +16,6 @@
 *.safetensors
 *.gguf
 .DS_Store
+
+# Machine-specific Cargo config (see .cargo/config.toml.example)
+/.cargo/config.toml

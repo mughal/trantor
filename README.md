@@ -44,6 +44,12 @@ cargo test --workspace
 cargo build --workspace --release
 ```
 
+**Windows build note:** if `cargo build` cannot find `link.exe` or the C
+compiler (for example with an unregistered Visual Studio 2019 Build Tools
+install), copy [`.cargo/config.toml.example`](.cargo/config.toml.example) to
+`.cargo/config.toml` (git-ignored) and adjust the paths. Machines with current
+Build Tools and CI do not need it.
+
 Try it:
 
 ```powershell

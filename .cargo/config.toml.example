@@ -1,0 +1,30 @@
+# Example local Cargo config for Windows machines with an unregistered
+# Visual Studio 2019 Build Tools install.
+#
+# Copy this file to .cargo/config.toml (which is git-ignored) and adjust the
+# paths to your machine. It is NOT needed on machines with current Visual
+# Studio Build Tools installed through the normal installer (with the
+# "Desktop development with C++" workload), and it is NOT used in CI.
+#
+# Why: on some machines the VS 2019 Build Tools install is not registered where
+# rustc and the `cc` crate look for a toolchain (`vswhere` reports no
+# installation), so the MSVC compiler, linker and SDK must be pointed at
+# directly. Replace <MSVC_VERSION> (e.g. the folder name under
+# VC\Tools\MSVC) and <SDK_VERSION> (the folder name under
+# Windows Kits\10\Lib) with the versions installed on your machine.
+
+# rustc cannot find link.exe on its own, so name the MSVC linker explicitly.
+[target.x86_64-pc-windows-msvc]
+linker = 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\<MSVC_VERSION>\bin\Hostx64\x64\link.exe'
+
+[env]
+# C compiler and archiver for build scripts using the `cc` crate
+# (for example bundled SQLite), which also cannot discover the toolchain.
+CC = 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\<MSVC_VERSION>\bin\Hostx64\x64\cl.exe'
+AR = 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\<MSVC_VERSION>\bin\Hostx64\x64\lib.exe'
+# Library search path normally set by the VS developer prompt: MSVC runtime
+# libraries plus the Windows SDK's ucrt and um libraries.
+LIB = 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\<MSVC_VERSION>\lib\x64;C:\Program Files (x86)\Windows Kits\10\Lib\<SDK_VERSION>\ucrt\x64;C:\Program Files (x86)\Windows Kits\10\Lib\<SDK_VERSION>\um\x64'
+# Header search path normally set by the VS developer prompt: MSVC headers
+# plus the Windows SDK's ucrt, um, shared and winrt headers.
+INCLUDE = 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\<MSVC_VERSION>\include;C:\Program Files (x86)\Windows Kits\10\Include\<SDK_VERSION>\ucrt;C:\Program Files (x86)\Windows Kits\10\Include\<SDK_VERSION>\um;C:\Program Files (x86)\Windows Kits\10\Include\<SDK_VERSION>\shared;C:\Program Files (x86)\Windows Kits\10\Include\<SDK_VERSION>\winrt'
