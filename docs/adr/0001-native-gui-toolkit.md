@@ -1,6 +1,6 @@
 # ADR 0001: Native GUI toolkit
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-06; Phase 1 accessibility gate still applies)
 - **Date:** 2026-12-06
 - **Deciders:** Project owner
 - **Related:** SPEC §0.1, §3, §12, §19.1; AGENTS.md Agent H
@@ -32,7 +32,7 @@ What the GUI needs to do in v0.1 to v0.6:
 
 Not considered: Tauri/Dioxus-desktop (WebView, conflicts with "no browser"), raw Win32/WinUI via `windows-rs` (Windows-only, far more code, no cross-platform future).
 
-## Decision (proposed)
+## Decision
 
 Use **egui/eframe** for `trantor-desktop`, behind a hard accessibility gate.
 

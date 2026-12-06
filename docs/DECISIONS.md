@@ -4,7 +4,7 @@ Each nontrivial decision gets `docs/adr/NNNN-short-name.md` with: Status / Conte
 
 | ADR | Status | Decision required |
 |---|---|---|
-| [0001](adr/0001-native-gui-toolkit.md) | Proposed | Rust native UI (`egui/eframe`) and accessibility check |
+| [0001](adr/0001-native-gui-toolkit.md) | Accepted | Rust native UI (`egui/eframe`) and accessibility check |
 | [0002](adr/0002-sqlite-schema-and-vector-adapter.md) | Proposed | SQLite schema, transaction pattern and vector adapter |
 | 0003 | Proposed | Windows filesystem monitoring backends (watcher + USN fallback) |
 | 0004 | Proposed | Embedding model licensing/versioning and ONNX Runtime packaging |
