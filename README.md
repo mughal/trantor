@@ -50,6 +50,11 @@ install), copy [`.cargo/config.toml.example`](.cargo/config.toml.example) to
 `.cargo/config.toml` (git-ignored) and adjust the paths. Machines with current
 Build Tools and CI do not need it.
 
+Semantic search compiles `tract-linalg`, whose build script also needs
+`lib.exe` and `ml64.exe` and finds them only through the Visual Studio
+installer registry. On such an unregistered install, build from the
+"x64 Native Tools Command Prompt" (or after running `vcvars64.bat`).
+
 Try it:
 
 ```powershell
