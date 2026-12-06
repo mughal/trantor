@@ -1,6 +1,6 @@
 # ADR 0007: Roots, exclusions, links and offline volumes
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-06)
 - **Date:** 2026-12-06
 - **Deciders:** Project owner
 - **Related:** SPEC §0.6, §2.1, §6.1, §13, §18; ADR 0002 (schema); ADR 0003 (watchers, pending)
@@ -9,7 +9,7 @@
 
 Trantor must index only what the user approved, must never silently index every user folder, must not show removed or disconnected files as live, and must not mass-delete records when a drive is unplugged. These rules have to be enforced in the scanner and in every query path (filename, FTS, vector, LLM evidence). This ADR fixes the semantics so `trantor-fs`, `trantor-storage` and `trantor-desktop` implement the same thing.
 
-## Decision (proposed)
+## Decision
 
 ### 1. Roots
 
@@ -80,7 +80,7 @@ Files with `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN` or `OFFLINE`
 ## Alternatives
 
 - **Silent default roots (index the user profile automatically):** rejected by SPEC §2.1.
-- **No suggestions, empty first run:** safest, but most users would have to browse for Documents themselves; the pre-ticked list still needs an explicit click, so consent is preserved. The owner may choose unticked suggestions instead.
+- **No suggestions, empty first run:** safest, but most users would have to browse for Documents themselves; the pre-ticked list still needs an explicit click, so consent is preserved. Owner chose pre-ticked suggestions (2026-12-06).
 - **Allow overlapping roots with per-root policies:** ambiguous ownership and duplicate work for the same file. Rejected.
 - **Follow links by default:** risks scope escape and loops; rejected.
 - **Hydrate cloud files by default:** silent bulk downloads and bandwidth/storage surprises; rejected.

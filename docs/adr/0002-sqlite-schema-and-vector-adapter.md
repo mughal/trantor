@@ -1,6 +1,6 @@
 # ADR 0002: SQLite schema, transaction pattern and vector adapter
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-06)
 - **Date:** 2026-12-06
 - **Deciders:** Project owner; schema owner (Agent C) reviewed by contracts owner (Agent A)
 - **Related:** SPEC §5, §6, §8, §13, §14, §18, §19.3; ADR 0007 (roots/exclusions)
@@ -18,7 +18,7 @@ Hard requirements this schema must satisfy:
 - Offline roots never cause mass deletion (ADR 0007).
 - Crash-safe job queue with leases; at-least-once, idempotent writes.
 
-## Decision (proposed)
+## Decision
 
 ### 1. Driver and file
 
@@ -93,9 +93,12 @@ vector_namespaces(id, model_id, model_version, modality CHECK(modality IN('text'
                   dimension, metric, normalized, created_at)  UNIQUE(model_id, model_version, modality)
 
 embeddings(id, namespace_id → vector_namespaces, source_kind CHECK(source_kind IN('chunk','image')),
-           source_hash BLOB,   -- text_hash of the chunk or SHA-256 of image region
-           vector BLOB)        -- little-endian f32 × dimension
+           source_hash BLOB)   -- text_hash of the chunk or SHA-256 of image region
   UNIQUE(namespace_id, source_kind, source_hash)
+
+vec_ns_<namespace_id> USING vec0(embedding float[<dimension>] distance_metric=cosine)
+  -- one sqlite-vec table per namespace, created by the storage layer when a namespace is registered;
+  -- vec0 rowid = embeddings.id. Vectors live only here.
 
 job_queue(id, kind, dedupe_key UNIQUE, priority, status, attempts, max_attempts,
           lease_owner, lease_expires_at, run_after, checkpoint_json, last_error, created_at, updated_at)
@@ -129,21 +132,21 @@ pub trait VectorStore: Send + Sync {
 }
 ```
 
-**Default implementation for Phase 3: `BlobVectorStore`**, vectors as f32 BLOBs in the plain `embeddings` table, exact brute-force cosine (vectors pre-normalised, so dot product) with SIMD via a portable crate, streaming rows from the read pool, filter applied by SQL join before scoring. No SQLite extension to load or ship.
+**Implementation from Phase 3: `SqliteVecStore`**, using [`sqlite-vec`](https://github.com/asg017/sqlite-vec) `vec0` virtual tables (owner decision, 2026-12-06).
 
-Rough cost at 384 dimensions: 100k chunks ≈ 150 MB of vectors read per query from page cache; well within the 1.5 s semantic target on a modern laptop, to be measured. At 1M chunks a full scan is likely too slow, which is the trigger to add an ANN adapter.
+- **Version:** pin the latest stable release (v0.1.9 at the time of writing), which does exact (flat) KNN. Do not use the v0.1.10 alphas (DiskANN / rescore / IVF) until a stable release ships them; adopting ANN later is a separate addendum after benchmarks.
+- **Linking:** use the `sqlite-vec` Rust crate, which compiles the C source with `cc` and is registered on every connection via `sqlite3_auto_extension` before rusqlite opens it. Statically linked into `trantor.exe`; no runtime DLL loading, and `load_extension` stays disabled. Requires an MSVC C toolchain in CI (already present on Windows runners). Record the sqlite-vec version in `trantor doctor`.
+- **Layout:** one `vec0` table per vector namespace (`vec_ns_<id>`, dimension fixed per table), `distance_metric=cosine`, vectors stored as f32. `embeddings` keeps the metadata and its `id` is the `vec0` rowid. Inserts and deletes on `embeddings` and `vec_ns_*` happen in the same writer transaction.
+- **Filtering (root, state, exclusions):** embeddings are content-keyed and can be shared by files in different roots, so root cannot be a `vec0` partition key. Search runs KNN with an over-fetch (`k × 4`, minimum 200), joins the candidates through `chunks → extraction_runs → files → roots`, applies the filters in SQL, and repeats with a larger `k` (up to a cap) if too few survive. Exclusion correctness therefore never depends on sqlite-vec; only recall under very restrictive filters does, and that is measured.
+- **Cargo feature:** `vectors-sqlite-vec`, on by default in `trantor-desktop` and `trantor-cli`. With it off (or embeddings disabled) the core still builds and runs (SPEC §4); semantic search reports `Unavailable`.
+- **Risks accepted:** pre-1.0 extension in the trust boundary of our DB; a C dependency in a Rust-first build; upgrades may change on-disk `vec0` format. Mitigation: pinned version, fuzz-tested upstream, and the vector index is rebuildable (re-embed from chunks) if a format change or corruption occurs.
 
-**Optional adapters behind cargo features, evaluated at Phase 3 benchmark:**
-
-- `sqlite-vec` (`vec0` virtual table). Stable v0.1.9 is flat/exact search; ANN (DiskANN, rescore) is only in v0.1.10 alphas as of this ADR. Re-check before choosing.
-- SQLite's `vec1` extension (IVF + product quantisation, v0.8). Check licence and Windows build (AVX2 vs multi-arch target).
-
-Switching adapters is a rebuild of the vector index from `embeddings` or from re-embedding; no other table changes.
+**Fallback adapter:** a small `BlobVectorStore` (exact brute force over f32 BLOBs) is kept for tests and as the rollback target; it is not shipped by default. SQLite's `vec1` (IVF + product quantisation) is noted as a future ANN candidate to evaluate alongside sqlite-vec's DiskANN.
 
 ## Alternatives
 
 - **UUID primary keys** (SPEC sketch): portable across devices but larger indexes and incompatible with FTS5 `content_rowid` without a mapping table. Rejected for now.
-- **`sqlite-vec` as the default from day one:** less code, but pre-1.0, ANN still alpha, adds a C extension to the Windows build and makes root filtering depend on its metadata/partition support. Kept as an optional adapter.
+- **Plain SQLite BLOBs with our own brute-force scan as the default:** no C extension and fewer moving parts, but more custom code and we would end up adopting an ANN extension later anyway. Not chosen; kept as the test/rollback adapter.
 - **Separate vector DB (LanceDB, Qdrant embedded, usearch file):** second storage engine, separate transactions and backup story; filters duplicated. Rejected for MVP; can sit behind `VectorStore` later.
 - **Diesel / SQLx:** heavier; SQLx async adds little given a single writer thread. `rusqlite` keeps SQL explicit and reviewable.
 - **Multiple writer connections:** SQLite serialises writers anyway; contention and `SQLITE_BUSY` handling get harder.
@@ -152,14 +155,15 @@ Switching adapters is a rebuild of the vector index from `embeddings` or from re
 
 - Agent C owns all SQL. Other agents propose schema changes in PR/ADR text (AGENTS.md rule 6).
 - SPEC §4.1 domain ID types change from `Uuid` to `i64` newtypes; Agent A records this in the contracts PR.
-- Vector search is exact (good recall, simple tests) until data shows it is too slow.
+- Vector search is exact (sqlite-vec flat KNN) until a stable sqlite-vec ANN release is benchmarked and adopted.
+- Windows CI must build C code (sqlite-vec) alongside bundled SQLite; licence of sqlite-vec (MIT OR Apache-2.0) recorded in the dependency audit.
 - Phase 4–6 tables are deliberately left to later ADRs so we do not freeze guesses.
 
 ## Rollback
 
 - Any schema mistake before v0.1 ships: edit the initial migration freely.
 - After release: forward migrations only, or `rebuild_required` migration that rebuilds the index from source files while keeping roots, settings and baselines.
-- Vector backend: switch `VectorStore` implementation and rebuild the vector index.
+- Vector backend: switch `VectorStore` to `BlobVectorStore` (or another adapter), copy vectors out of `vec_ns_*` or re-embed from chunks, drop the `vec0` tables.
 
 ## Verification
 
@@ -169,4 +173,6 @@ Switching adapters is a rebuild of the vector index from `embeddings` or from re
 - [ ] Exclusion fixture: after excluding a folder, filename, FTS and vector queries return nothing from it.
 - [ ] Unplug simulation: root `offline`, zero rows changed in `files`.
 - [ ] Filename search p95 ≤ 300 ms on 100k synthetic files; record hardware.
-- [ ] `BlobVectorStore` kNN p95 at 10k / 100k / 1M chunks recorded; ANN adapter decision recorded in an addendum.
+- [ ] sqlite-vec KNN p95 at 10k / 100k / 1M chunks recorded with hardware; ANN decision recorded in an addendum.
+- [ ] Filtered KNN fixture: a query whose nearest neighbours are all in an excluded folder still returns k results from allowed roots (over-fetch loop works).
+- [ ] Windows release build links sqlite-vec statically; `trantor doctor` reports its version; `load_extension` is disabled.
