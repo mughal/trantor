@@ -5,6 +5,8 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+## [0.0.2] — 2026-12-07
+
 ### Added — optional AI service: summaries and Ask AI (ADR-0008)
 - `trantor-llm`: OpenAI Chat Completions client (ureq + rustls), endpoint
   normalisation and local / private network / internet classification,

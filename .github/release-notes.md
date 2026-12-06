@@ -29,9 +29,24 @@ gh attestation verify .\trantor.exe -R __REPO__
 ```
 
 Trantor reads only the folders you tick, and keeps its index on your own
-disk. **Search by meaning is optional and the model is not included**: the
-app downloads it (about 134 MB) only when you ask, and that is its only
-network access. File names and document text are searchable without it.
+disk. Search by file name and by the words inside documents works offline
+from the first run.
 
-This is an early build: expect rough edges, and no compatibility promise
-for the index between versions. The source is licensed under Apache-2.0.
+**Search by meaning needs a model that is not included in the download.**
+On first run Trantor offers to fetch it (BGE small English, about 134 MB)
+and does so only if you say yes; a model already on disk is used without
+asking. With it, a search for *pump pressure problems* also finds a report
+that only says *the reservoir pump lost pressure*.
+
+**The AI assistant is optional and off until you set it up.** Point it at
+any OpenAI-compatible service (a local one or a hosted one); settings are
+saved only after a successful connection test, and the key is kept in
+Windows Credential Manager. It then summarises documents, PDFs, sheets and
+pictures in the background and answers questions from your files with
+numbered sources. Every place that sends content says that the service can
+read it. Without it, Trantor makes no network calls apart from the model
+download you agree to.
+
+This is an early build: expect rough edges. The index moves to schema
+version 6, so older builds will refuse an index this one has opened. The
+source is licensed under Apache-2.0.

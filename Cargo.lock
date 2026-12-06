@@ -4688,7 +4688,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-app"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "dirs",
  "image",
@@ -4712,7 +4712,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "clap",
  "tempfile",
@@ -4723,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -4737,7 +4737,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-domain"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4748,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-embed"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4763,7 +4763,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-extract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "calamine",
  "encoding_rs",
@@ -4777,7 +4777,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-fs"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "file-id",
  "globset",
@@ -4792,14 +4792,14 @@ dependencies = [
 
 [[package]]
 name = "trantor-integrity"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "trantor-domain",
 ]
 
 [[package]]
 name = "trantor-llm"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "keyring",
  "serde",
@@ -4810,14 +4810,14 @@ dependencies = [
 
 [[package]]
 name = "trantor-search"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "trantor-domain",
 ]
 
 [[package]]
 name = "trantor-storage"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4832,7 +4832,7 @@ dependencies = [
 
 [[package]]
 name = "trantor-vision"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "trantor-domain",
 ]
