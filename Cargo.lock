@@ -3594,6 +3594,8 @@ name = "trantor-app"
 version = "0.0.1"
 dependencies = [
  "dirs",
+ "image",
+ "lopdf",
  "tempfile",
  "time",
  "trantor-domain",
@@ -3605,6 +3607,7 @@ dependencies = [
  "trantor-search",
  "trantor-storage",
  "trantor-vision",
+ "zip",
 ]
 
 [[package]]

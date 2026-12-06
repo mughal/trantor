@@ -9,19 +9,25 @@
 use crate::actions;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use trantor_app::facts::{FileFacts, file_facts};
 use trantor_app::{AppCommands, BrowseOrder, FileCategory, LocalApp};
 use trantor_desktop::state::{DesktopState, ListItem, View};
-use trantor_domain::{FileState, RootState, Timestamp};
+use trantor_domain::{FileId, FileState, RootState, Timestamp};
 
 const REFRESH_EVERY: Duration = Duration::from_millis(1500);
+/// Preferred window size in points; shrunk to fit smaller or scaled screens.
+const PREFERRED_SIZE: Vec2 = Vec2::new(1200.0, 760.0);
 
 pub fn run(app: Result<LocalApp, String>, offset: time::UtcOffset) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Trantor {}", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([760.0, 480.0]),
+            // A conservative first size; the first frames resize it to fit
+            // the screen's work area (see `TrantorApp::fit_to_screen`).
+            .with_inner_size([1000.0, 620.0])
+            .with_min_inner_size([720.0, 440.0]),
         // Always open in the middle of the primary screen.
         centered: true,
         ..Default::default()
@@ -112,6 +118,13 @@ struct TrantorApp {
     last_refresh: Instant,
     confirm_remove: Option<trantor_domain::RootId>,
     scroll_to_selected: bool,
+    /// The window has been sized to the screen.
+    fitted: bool,
+    frames: u32,
+    about_open: bool,
+    /// Facts for the file shown in the preview pane.
+    facts: Option<(FileId, FileFacts)>,
+    facts_pending: Option<(FileId, mpsc::Receiver<FileFacts>)>,
 }
 
 impl TrantorApp {
@@ -123,6 +136,73 @@ impl TrantorApp {
             last_refresh: Instant::now(),
             confirm_remove: None,
             scroll_to_selected: false,
+            fitted: false,
+            frames: 0,
+            about_open: false,
+            facts: None,
+            facts_pending: None,
+        }
+    }
+
+    /// Size the window to fit the monitor (in points, so display scaling is
+    /// accounted for) with room for the taskbar and title bar, and centre it.
+    /// Runs once, as soon as the monitor size is known.
+    fn fit_to_screen(&mut self, ctx: &egui::Context) {
+        if self.fitted {
+            return;
+        }
+        self.frames += 1;
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let Some(monitor) = monitor.filter(|m| m.x > 1.0 && m.y > 1.0) else {
+            if self.frames > 30 {
+                self.fitted = true; // unknown monitor: keep the small default
+            }
+            return;
+        };
+        self.fitted = true;
+        // Leave space for the taskbar (~48 px) and the title bar (~32 px).
+        let size = Vec2::new(
+            PREFERRED_SIZE.x.min(monitor.x * 0.92),
+            PREFERRED_SIZE.y.min(monitor.y * 0.86 - 40.0),
+        )
+        .max(Vec2::new(640.0, 400.0));
+        let pos = egui::pos2(
+            ((monitor.x - size.x) * 0.5).max(0.0),
+            ((monitor.y - size.y - 80.0) * 0.5).max(0.0),
+        );
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+    }
+
+    /// Start reading facts for the selected file on a background thread, and
+    /// pick up finished results.
+    fn update_facts(&mut self, ctx: &egui::Context) {
+        if let Some((id, rx)) = &self.facts_pending
+            && let Ok(f) = rx.try_recv()
+        {
+            self.facts = Some((*id, f));
+            self.facts_pending = None;
+        }
+        let Some(item) = self.state.selected_item() else {
+            return;
+        };
+        let id = item.file_id;
+        let have = self.facts.as_ref().is_some_and(|(f, _)| *f == id)
+            || self.facts_pending.as_ref().is_some_and(|(f, _)| *f == id);
+        if have || item.state != FileState::Present {
+            return;
+        }
+        let path = item.path.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("trantor-facts".into())
+            .spawn(move || {
+                let _ = tx.send(file_facts(&path));
+                ctx.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.facts_pending = Some((id, rx));
         }
     }
 
@@ -190,8 +270,56 @@ impl TrantorApp {
 
     // ---- top bar -------------------------------------------------------
 
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Add folder…").clicked() {
+                    ui.close();
+                    self.pick_folder();
+                }
+                if ui.button("Indexed folders…").clicked() {
+                    ui.close();
+                    self.state.open_folders();
+                }
+                ui.separator();
+                if ui.button("Exit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Index", |ui| {
+                if ui.button("Indexed folders…").clicked() {
+                    ui.close();
+                    self.state.open_folders();
+                }
+                if ui.button("Rescan all folders").clicked() {
+                    ui.close();
+                    self.state.rescan_all();
+                }
+                let paused = self.state.app().is_paused();
+                if ui
+                    .button(if paused {
+                        "Resume indexing"
+                    } else {
+                        "Pause indexing"
+                    })
+                    .clicked()
+                {
+                    ui.close();
+                    self.state.toggle_pause();
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About Trantor").clicked() {
+                    ui.close();
+                    self.about_open = true;
+                }
+            });
+        });
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
+        self.menu_bar(ui);
+        ui.separator();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(self.state.view != View::Setup, egui::Button::new("Home"))
@@ -205,7 +333,7 @@ impl TrantorApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.state.query)
-                        .hint_text("Search file names (Ctrl+K)")
+                        .hint_text("Search names and document text (Ctrl+K)")
                         .desired_width(340.0),
                 );
                 if self.focus_search {
@@ -283,9 +411,14 @@ impl TrantorApp {
                     }
                 });
             }
-            if ui.button("+ Add folder…").clicked() {
-                self.pick_folder();
-            }
+            ui.horizontal(|ui| {
+                if ui.button("+ Add folder…").clicked() {
+                    self.pick_folder();
+                }
+                if ui.button("Manage…").clicked() {
+                    self.state.open_folders();
+                }
+            });
             ui.add_space(10.0);
             ui.label(RichText::new("FILE TYPES").small().weak());
             for c in FileCategory::ALL {
@@ -335,6 +468,9 @@ impl TrantorApp {
                         for (label, v) in [
                             ("Files seen", h.files_known),
                             ("Searchable", h.indexed),
+                            ("Documents read", h.documents_indexed),
+                            ("Documents waiting", h.documents_pending),
+                            ("Documents unreadable", h.documents_unreadable),
                             ("Scans waiting", h.queued),
                             ("Missing", h.stale),
                             ("Unreadable / offline", h.inaccessible),
@@ -527,7 +663,11 @@ impl TrantorApp {
                     with_thousands(self.state.total)
                 )
             } else {
-                format!("{} files", with_thousands(self.state.total))
+                format!(
+                    "{} file{}",
+                    with_thousands(self.state.total),
+                    if self.state.total == 1 { "" } else { "s" }
+                )
             };
             if self.state.index_incomplete {
                 label.push_str("  (index still catching up)");
@@ -562,6 +702,11 @@ impl TrantorApp {
             return;
         }
         let items = self.state.items.clone();
+        let folder_header = if self.state.view == View::Search {
+            "Folder, or text found"
+        } else {
+            "Folder"
+        };
         let selected = self.state.selected;
         let scroll_to = self.scroll_to_selected.then_some(selected).flatten();
         self.scroll_to_selected = false;
@@ -586,7 +731,7 @@ impl TrantorApp {
         }
         table
             .header(22.0, |mut h| {
-                for t in ["", "Name", "Folder", "Size", "Modified"] {
+                for t in ["", "Name", folder_header, "Size", "Modified"] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -607,8 +752,19 @@ impl TrantorApp {
                         }
                         ui.label(t);
                     });
-                    row.col(|ui| {
-                        ui.label(RichText::new(&item.folder).weak());
+                    row.col(|ui| match &item.excerpt {
+                        Some(ex) => {
+                            let loc = item
+                                .location
+                                .as_deref()
+                                .map(|l| format!("[{l}] "))
+                                .unwrap_or_default();
+                            ui.label(RichText::new(format!("{loc}{ex}")).italics())
+                                .on_hover_text(&item.folder);
+                        }
+                        None => {
+                            ui.label(RichText::new(&item.folder).weak());
+                        }
                     });
                     row.col(|ui| {
                         ui.label(human_size(item.size_bytes));
@@ -668,6 +824,21 @@ impl TrantorApp {
         }
         ui.add_space(10.0);
         ui.label(RichText::new(&item.name).heading().strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open").clicked() {
+                let r = actions::open(&item.path);
+                self.note(r);
+            }
+            if ui.button("Show in folder").clicked() {
+                let r = actions::reveal(&item.path);
+                self.note(r);
+            }
+            if ui.button("Copy path").clicked() {
+                ui.ctx().copy_text(item.path.display().to_string());
+                self.state.set_notice("Path copied");
+            }
+        });
         ui.add_space(6.0);
         egui::Grid::new("preview_grid")
             .num_columns(2)
@@ -711,24 +882,236 @@ impl TrantorApp {
                     ui.end_row();
                 }
             });
+        if let Some(excerpt) = &item.excerpt {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(match &item.location {
+                            Some(loc) => format!("Found in the text, {loc}"),
+                            None => "Found in the text".to_owned(),
+                        })
+                        .strong(),
+                    );
+                    ui.label(format!("…{excerpt}…"));
+                });
+        }
+        self.preview_facts(ui, item);
         ui.add_space(6.0);
         ui.label(RichText::new("Location").weak());
         ui.add(egui::Label::new(item.path.display().to_string()).wrap());
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.button("Open").clicked() {
-                let r = actions::open(&item.path);
-                self.note(r);
+    }
+
+    fn preview_facts(&self, ui: &mut egui::Ui, item: &ListItem) {
+        if item.state != FileState::Present {
+            return;
+        }
+        let facts = self
+            .facts
+            .as_ref()
+            .filter(|(id, _)| *id == item.file_id)
+            .map(|(_, f)| f);
+        let Some(f) = facts else {
+            if self
+                .facts_pending
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item.file_id)
+            {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Reading details…").weak());
+                });
             }
-            if ui.button("Show in folder").clicked() {
-                let r = actions::reveal(&item.path);
-                self.note(r);
+            return;
+        };
+        if !f.facts.is_empty() {
+            ui.add_space(4.0);
+            egui::Grid::new("facts_grid")
+                .num_columns(2)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    for (label, value) in &f.facts {
+                        ui.label(RichText::new(label).weak());
+                        ui.label(RichText::new(value).strong());
+                        ui.end_row();
+                    }
+                });
+        }
+        if !f.sheets.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Sheet names").weak());
+            for name in f.sheets.iter().take(30) {
+                ui.label(format!("  • {name}"));
             }
-            if ui.button("Copy path").clicked() {
-                ui.ctx().copy_text(item.path.display().to_string());
-                self.state.set_notice("Path copied");
+            if f.sheets.len() > 30 {
+                ui.label(RichText::new(format!("  and {} more", f.sheets.len() - 30)).weak());
             }
-        });
+        }
+        if let Some(note) = &f.note {
+            ui.label(RichText::new(note).weak().italics());
+        }
+        if matches!(
+            item.category,
+            FileCategory::Docs | FileCategory::Sheets | FileCategory::Pdfs | FileCategory::Images
+        ) {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Summary").strong());
+                    ui.label(
+                        RichText::new(
+                            "A short AI summary will appear here once you connect an AI \
+                             provider in a later version. Nothing is sent anywhere today.",
+                        )
+                        .weak(),
+                    );
+                });
+        }
+    }
+
+    fn folders_window(&mut self, ctx: &egui::Context) {
+        if !self.state.folders_open {
+            return;
+        }
+        let mut open = true;
+        let roots = self.state.roots.clone();
+        let mut rescan = None;
+        let mut remove = None;
+        let mut reveal = None;
+        let mut add = false;
+        let mut add_typed = false;
+        egui::Window::new("Indexed folders")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Trantor only looks inside these folders. Removing a folder deletes its \
+                     index entries; your files are never touched.",
+                );
+                ui.add_space(6.0);
+                if roots.is_empty() {
+                    ui.label(RichText::new("No folders yet.").weak());
+                }
+                egui::Grid::new("folders_grid")
+                    .striped(true)
+                    .num_columns(5)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for t in ["Folder", "Status", "Files", "Last scanned", ""] {
+                            ui.strong(t);
+                        }
+                        ui.end_row();
+                        for r in &roots {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&r.display_name).strong());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(r.path.display().to_string()).weak().small(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            });
+                            let scanning = self.state.health.scanning == Some(r.id);
+                            ui.label(if scanning {
+                                "Scanning…"
+                            } else {
+                                match r.state {
+                                    RootState::NotScanned => "Waiting to scan",
+                                    RootState::Scanning => "Scanning",
+                                    RootState::Paused => "Paused",
+                                    RootState::Idle if r.last_scan_completed_at.is_none() => {
+                                        "Scan not finished"
+                                    }
+                                    RootState::Idle => "Up to date",
+                                    RootState::Offline => "Offline (drive not connected)",
+                                    RootState::Inaccessible => "No access",
+                                }
+                            });
+                            ui.label(with_thousands(
+                                self.state.root_files.get(&r.id).copied().unwrap_or(0),
+                            ));
+                            ui.label(self.date(r.last_scan_completed_at));
+                            ui.horizontal(|ui| {
+                                if ui.button("Open").clicked() {
+                                    reveal = Some(r.path.clone());
+                                }
+                                if ui.button("Rescan").clicked() {
+                                    rescan = Some(r.id);
+                                }
+                                if ui.button("Remove…").clicked() {
+                                    remove = Some(r.id);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("+ Add folder…").clicked() {
+                        add = true;
+                    }
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.state.folder_input)
+                            .hint_text("or type a folder path")
+                            .desired_width(300.0),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Add").clicked() || enter {
+                        add_typed = true;
+                    }
+                });
+            });
+        if let Some(p) = reveal {
+            let r = actions::open(&p);
+            self.note(r);
+        }
+        if let Some(id) = rescan {
+            self.state.rescan(id);
+        }
+        if let Some(id) = remove {
+            self.confirm_remove = Some(id);
+        }
+        if add {
+            self.pick_folder();
+        }
+        if add_typed {
+            self.state.add_typed_folder();
+        }
+        if !open {
+            self.state.folders_open = false;
+        }
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.about_open;
+        egui::Window::new("About Trantor")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.heading(format!("Trantor {}", env!("CARGO_PKG_VERSION")));
+                ui.label("Find what you know is somewhere on your computer.");
+                ui.label("Everything stays on this PC: indexing and search run locally.");
+                ui.label(
+                    RichText::new(format!(
+                        "Folder scanner: {}",
+                        self.state.app().walker_name()
+                    ))
+                    .weak(),
+                );
+            });
+        self.about_open = open;
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
@@ -808,7 +1191,12 @@ impl eframe::App for TrantorApp {
             self.state.refresh();
         }
         ctx.request_repaint_after(REFRESH_EVERY);
+        self.fit_to_screen(&ctx);
+        if !self.fitted {
+            ctx.request_repaint();
+        }
         self.handle_keys(&ctx);
+        self.update_facts(&ctx);
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("footer").show(ui, |ui| {
@@ -854,6 +1242,8 @@ impl eframe::App for TrantorApp {
                 View::Category(_) | View::Search => self.file_list(ui),
             }
         });
+        self.folders_window(&ctx);
+        self.about_window(&ctx);
         self.remove_dialog(&ctx);
     }
 }

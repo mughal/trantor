@@ -7,6 +7,7 @@
 
 pub mod browse;
 pub mod content;
+pub mod facts;
 pub mod local;
 pub mod mock;
 pub mod paths;

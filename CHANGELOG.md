@@ -5,6 +5,21 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Changed — desktop polish
+- The window sizes itself to the screen's work area on the first frame
+  (accounts for display scaling and the taskbar), so the footer is always
+  visible.
+- Menu bar (File, Index, Help) and an "Indexed folders" window listing each
+  folder with status, file count and last scan, with Open, Rescan, Remove
+  and Add folder.
+- Preview pane shows quick facts read from file metadata only: PDF page
+  count, Word pages and words, Excel sheet count and names, PowerPoint
+  slides, image dimensions (`trantor_app::facts`, off the UI thread,
+  cloud-only files never opened), and a placeholder for future AI
+  summaries. Open / Show in folder / Copy path sit right under the name.
+- Search box searches names and document text (default hybrid mode);
+  content hits show the matching text and page/slide/sheet in the list and
+  preview. Footer and index health show documents read/waiting/unreadable.
 ### Added — Phase 2 document text and content search
 - `trantor-extract`: real extractors for plain text/Markdown/CSV/`.eml`
   (UTF-8, UTF-16, Windows-1252), HTML (visible text only), Word `.docx` and

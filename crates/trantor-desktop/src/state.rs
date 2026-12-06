@@ -1,6 +1,7 @@
 //! GUI-independent view model. All behaviour lives here so it can be tested
 //! without opening a window; the egui layer only renders and forwards input.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
@@ -8,7 +9,7 @@ use trantor_app::{
     suggested_folders,
 };
 use trantor_domain::{
-    FileId, FileRecord, FileState, MatchKind, RootId, ScanRoot, SearchHit, SearchMode,
+    FileId, FileRecord, FileState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
     SearchRequest, Timestamp,
 };
 
@@ -46,6 +47,20 @@ pub struct ListItem {
     pub category: FileCategory,
     pub extension: Option<String>,
     pub match_kind: Option<MatchKind>,
+    /// Short text around a content match.
+    pub excerpt: Option<String>,
+    /// Where in the document the content match is ("page 3", "sheet Q1").
+    pub location: Option<String>,
+}
+
+fn describe(p: &Provenance) -> Option<String> {
+    if let Some(n) = p.page {
+        Some(format!("page {n}"))
+    } else if let Some(n) = p.slide {
+        Some(format!("slide {n}"))
+    } else {
+        p.sheet.as_ref().map(|s| format!("sheet {s}"))
+    }
 }
 
 fn split_rel(rel: &str) -> (String, String) {
@@ -77,6 +92,8 @@ impl ListItem {
             modified_at: f.modified_at,
             state: f.state,
             match_kind: None,
+            excerpt: None,
+            location: None,
         }
     }
 
@@ -96,6 +113,8 @@ impl ListItem {
             modified_at: h.modified_at,
             state: h.state,
             match_kind: Some(h.match_kind),
+            location: h.provenance.as_ref().and_then(describe),
+            excerpt: h.excerpt,
         }
     }
 }
@@ -142,6 +161,10 @@ pub struct DesktopState<A: AppCommands> {
     pub setup: Vec<SetupChoice>,
     /// Text box for typing a folder path.
     pub folder_input: String,
+    /// The "Indexed folders" window is open.
+    pub folders_open: bool,
+    /// Visible file count per root, refreshed while the folders window is open.
+    pub root_files: HashMap<RootId, u64>,
 }
 
 impl<A: AppCommands> DesktopState<A> {
@@ -179,6 +202,8 @@ impl<A: AppCommands> DesktopState<A> {
             notice: None,
             setup,
             folder_input: String::new(),
+            folders_open: false,
+            root_files: HashMap::new(),
         };
         s.refresh();
         if s.roots.is_empty() {
@@ -226,9 +251,42 @@ impl<A: AppCommands> DesktopState<A> {
         if let Some(c) = self.report(self.app.category_counts(self.root_filter)) {
             self.counts = c;
         }
+        if self.folders_open {
+            self.load_root_files();
+        }
         if self.health.files_known != before || self.recent.is_empty() {
             self.reload();
         }
+    }
+
+    fn load_root_files(&mut self) {
+        let ids: Vec<RootId> = self.roots.iter().map(|r| r.id).collect();
+        let mut counts = HashMap::new();
+        for id in ids {
+            if let Some(c) = self.report(self.app.category_counts(Some(id))) {
+                counts.insert(id, c.total());
+            }
+        }
+        self.root_files = counts;
+    }
+
+    /// Open the "Indexed folders" window.
+    pub fn open_folders(&mut self) {
+        self.folders_open = true;
+        self.load_root_files();
+    }
+
+    /// Queue a rescan of every folder.
+    pub fn rescan_all(&mut self) {
+        let ids: Vec<RootId> = self.roots.iter().map(|r| r.id).collect();
+        for id in &ids {
+            let r = self.app.request_rescan(*id);
+            self.report(r);
+        }
+        if !ids.is_empty() {
+            self.set_notice(format!("Rescan queued for {} folder(s)", ids.len()));
+        }
+        self.refresh();
     }
 
     /// Re-run whatever the main pane shows.
@@ -281,7 +339,6 @@ impl<A: AppCommands> DesktopState<A> {
 
     fn load_search(&mut self) {
         let mut req = SearchRequest::new(self.query.clone());
-        req.mode = SearchMode::Filename;
         req.limit = PAGE_SIZE;
         if let Some(r) = self.root_filter {
             req.filters.roots = vec![r];
@@ -511,6 +568,12 @@ impl<A: AppCommands> DesktopState<A> {
                 self.health.scan_discovered
             );
         }
+        if self.health.documents_pending > 0 {
+            return format!(
+                "Reading documents: {} waiting",
+                self.health.documents_pending
+            );
+        }
         if self.health.queued > 0 {
             return format!("{} folder scan(s) waiting", self.health.queued);
         }
@@ -590,6 +653,15 @@ mod tests {
         assert_eq!(s.status_text(), "Indexing paused");
         s.toggle_pause();
         assert!(!s.app().is_paused());
+    }
+
+    #[test]
+    fn folders_window_counts_files_per_root() {
+        let mut s = state();
+        s.open_folders();
+        assert!(s.folders_open);
+        let id = s.roots[0].id;
+        assert_eq!(s.root_files.get(&id), Some(&6), "missing file not counted");
     }
 
     #[test]

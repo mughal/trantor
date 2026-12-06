@@ -28,6 +28,9 @@ trantor-vision = { workspace = true, optional = true }
 trantor-llm = { workspace = true, optional = true }
 time.workspace = true
 dirs.workspace = true
+zip.workspace = true
+lopdf.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
