@@ -10,7 +10,7 @@
 # Assets (SPEC "Release workflow"):
 #   trantor.exe                    the desktop app, the file the website links to
 #   trantor.exe.sha256             its checksum, one line
-#   trantor-windows-x64.zip        portable ZIP: trantor.exe + trantor-cli.exe + README
+#   trantor-windows-x64.zip        portable ZIP: trantor.exe + trantor-cli.exe + README, LICENSE, NOTICE
 #   checksums.txt                  SHA-256 of every file above
 #
 # The embedding model is never bundled: the app downloads it only when the user
@@ -85,7 +85,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist, pkg | Out-Null
           Copy-Item target/release/trantor.exe dist/
-          Copy-Item target/release/trantor.exe, target/release/trantor-cli.exe, README.md pkg/
+          Copy-Item target/release/trantor.exe, target/release/trantor-cli.exe, README.md, LICENSE, NOTICE pkg/
           Compress-Archive -Path pkg/* -DestinationPath dist/trantor-windows-x64.zip
           $exeHash = (Get-FileHash dist/trantor.exe -Algorithm SHA256).Hash.ToLower()
           "$exeHash  trantor.exe" | Out-File -Encoding ascii dist/trantor.exe.sha256

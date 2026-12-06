@@ -1,0 +1,18 @@
+Trantor
+Copyright 2026 Yasir (github.com/mughal) and the Trantor contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full terms.
+
+Origin of the idea
+------------------
+Trantor began with an idea from Yasir (github.com/mughal). He wanted one
+local tool that could find a file however he remembered it: by its name, by
+the words inside it, by what it is about, or by a picture that looks like
+it, and that could also point out duplicate files and check that files have
+not changed. He had not come across a tool that combined all of these, so
+he set out to have one built.
+
+Yasir is credited as the originator of the concept and the product idea.
+He did not write the source code: it was written by Claude, Anthropic's AI
+model, working under Yasir's direction.

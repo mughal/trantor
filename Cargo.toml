@@ -9,7 +9,7 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 repository = "https://github.com/mughal/trantor"
-# License intentionally omitted until a LICENSE file is committed (see README "Licensing").
+license = "Apache-2.0"
 
 [workspace.dependencies]
 trantor-domain = { path = "crates/trantor-domain" }

@@ -105,4 +105,6 @@ No indexing outside explicitly approved roots. No remote data processing without
 
 ## Licensing
 
-License choice is pending dependency and model redistribution review. The spec proposes a permissive Rust code license (MIT OR Apache-2.0), but **do not represent the repository as licensed until a LICENSE file is committed**.
+Trantor is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for the copyright line and credit for the origin of the idea.
+
+The optional search-by-meaning model is not part of this repository or the release download; it is fetched only on request and keeps its own licence.

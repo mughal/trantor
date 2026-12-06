@@ -5,6 +5,13 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — Apache-2.0 licence
+- The source is now licensed under the Apache License, Version 2.0
+  (`LICENSE`), with a `NOTICE` that carries the copyright line and credits
+  Yasir (github.com/mughal) as originator of the concept and product idea.
+  Every crate declares `license = "Apache-2.0"`, and the portable ZIP now
+  ships `LICENSE` and `NOTICE`.
+
 ### Added — exact duplicate files on the dashboard
 - Background duplicate check: files that share their size with another
   file are SHA-256 hashed (a file with a unique size cannot have a copy),

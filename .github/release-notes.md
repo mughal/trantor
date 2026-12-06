@@ -34,4 +34,4 @@ app downloads it (about 134 MB) only when you ask, and that is its only
 network access. File names and document text are searchable without it.
 
 This is an early build: expect rough edges, and no compatibility promise
-for the index between versions. The source has no licence yet.
+for the index between versions. The source is licensed under Apache-2.0.
