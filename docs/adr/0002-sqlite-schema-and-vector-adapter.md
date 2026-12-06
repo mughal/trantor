@@ -176,3 +176,52 @@ pub trait VectorStore: Send + Sync {
 - [ ] sqlite-vec KNN p95 at 10k / 100k / 1M chunks recorded with hardware; ANN decision recorded in an addendum.
 - [ ] Filtered KNN fixture: a query whose nearest neighbours are all in an excluded folder still returns k results from allowed roots (over-fetch loop works).
 - [ ] Windows release build links sqlite-vec statically; `trantor doctor` reports its version; `load_extension` is disabled.
+
+## Addendum: Phase 1 implementation notes (2026-12-06)
+
+Migration `0002_core_index` implements the Phase 1 subset: `schema_migrations`,
+`roots`, `files`, `file_locations`, `files_name_fts` and `job_queue`.
+`dirs`, `change_events`, content, vector and integrity tables are left to the
+phases that use them. Differences from the logical schema above, all before
+v0.1 so the initial migration could still change:
+
+- **`roots.state`** uses the `RootState` contract values
+  (`not_scanned, scanning, paused, idle, offline, inaccessible`) rather than
+  `active/…/forgotten`. Forgetting a root deletes its row (cascading to files,
+  history and jobs), so no `forgotten` state is stored. `roots` also stores
+  `display_name`.
+- **`files`** adds search keys `rel_key`/`name_key` (NFC, always
+  case-folded) next to the identity key `path_key` (case-folded on Windows
+  only, so case-sensitive filesystems never collide). It stores
+  `extract_status`/`extract_detail`/`extractor_version` so every file has a
+  durable extractor status (`ExtractorStatus`) before Phase 2's
+  `extraction_runs` exists. `parent_dir_id` waits for `dirs`.
+- **`files_name_fts`** indexes only `rel_key` (it contains the name), as
+  external content over `files`, trigram tokenizer. Terms shorter than three
+  characters are matched with `instr` on `rel_key`; all terms are checked
+  exactly with `instr`, so FTS is only a pre-filter.
+- **`job_queue`** adds `kind_json` (the serialized `JobKind`), nullable
+  `root_id`/`file_id` foreign keys so jobs are removed with their target,
+  `rerun` (a running job re-enqueued runs again after it completes) and
+  `last_error_json`.
+- Times are `INTEGER` Unix milliseconds; file times `INTEGER` nanoseconds.
+- **Writer:** one write connection behind a mutex; each repository call is one
+  `BEGIN IMMEDIATE` transaction (a discovery batch is one transaction). The
+  dedicated writer thread with a bounded `WriteCommand` channel and 500-row /
+  250 ms group commits is deferred until profiling shows per-call
+  transactions are a bottleneck; it can be added behind the same repository
+  API. Readers: a pool of `query_only` connections (default 4).
+- **Missing marking** (`complete_scan`) only touches `present`/`unreadable`
+  rows: excluded rows stay excluded even though the walker no longer visits
+  them.
+- **Rename detection** during a scan: a new path whose `(volume_serial,
+  file_ref)` matches a row in the same root that has not been seen in the
+  current generation updates that row in place and appends to
+  `file_locations`. A second hard link seen in the same generation gets its
+  own row (ADR-0007 §4). Matching by `content_hash` + size waits for hashing.
+
+Verification status: migration fresh→head and v1→head tests, FK and FTS
+integrity checks, interrupted-scan resume, rename, unplug and
+excluded-file fixtures pass (`cargo test -p trantor-storage`). Filename
+search on 100k synthetic files: p50 35 ms, p95 93 ms (release build,
+4-vCPU Xeon 2.1 GHz cloud VM, Linux; `tests/perf.rs`, ignored by default).

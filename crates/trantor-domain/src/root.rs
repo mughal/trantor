@@ -13,6 +13,7 @@ pub struct ScanRoot {
     pub path: PathBuf,
     /// Human friendly label shown in the UI.
     pub display_name: String,
+    pub kind: RootKind,
     pub policy: RootPolicy,
     pub state: RootState,
     /// Incremented on each completed full scan; files not seen in the latest
@@ -20,6 +21,57 @@ pub struct ScanRoot {
     pub scan_generation: u64,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_scan_completed_at: Option<Timestamp>,
+}
+
+/// Kind of volume a root lives on (ADR-0007 §1). Detected by `trantor-fs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RootKind {
+    #[default]
+    Fixed,
+    Removable,
+    /// Mapped drive or UNC path; requires `RootPolicy::allow_network`.
+    Network,
+    /// Reserved for a future provider-specific adapter.
+    Cloud,
+}
+
+/// Volume identity recorded when a root is added, used to tell "offline"
+/// from "different drive at the same letter" (ADR-0007 §6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct VolumeInfo {
+    pub volume_guid: Option<String>,
+    pub volume_serial: Option<u64>,
+}
+
+/// A root the user has approved but which has not been persisted yet.
+/// `trantor-storage` assigns the [`RootId`] and returns a [`ScanRoot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewRoot {
+    pub path: PathBuf,
+    pub display_name: String,
+    pub kind: RootKind,
+    pub policy: RootPolicy,
+    pub volume: VolumeInfo,
+}
+
+impl NewRoot {
+    /// A fixed-disk root with default policy and a display name taken from the
+    /// last path component.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        Self {
+            path,
+            display_name,
+            kind: RootKind::default(),
+            policy: RootPolicy::default(),
+            volume: VolumeInfo::default(),
+        }
+    }
 }
 
 /// Lifecycle state of a root.
@@ -111,18 +163,14 @@ impl Default for RootPolicy {
 }
 
 impl ScanRoot {
-    /// A freshly approved root with default policy.
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        let display_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
+    /// An unscanned root with the given id (used by storage and test mocks).
+    pub fn from_new(id: RootId, new: NewRoot) -> Self {
         Self {
-            id: RootId::new(),
-            path,
-            display_name,
-            policy: RootPolicy::default(),
+            id,
+            path: new.path,
+            display_name: new.display_name,
+            kind: new.kind,
+            policy: new.policy,
             state: RootState::NotScanned,
             scan_generation: 0,
             last_scan_completed_at: None,
@@ -145,9 +193,10 @@ mod tests {
 
     #[test]
     fn new_root_is_not_scanned() {
-        let r = ScanRoot::new("fixtures/docs");
+        let r = ScanRoot::from_new(RootId::new(1), NewRoot::new("fixtures/docs"));
         assert_eq!(r.state, RootState::NotScanned);
         assert_eq!(r.display_name, "docs");
         assert_eq!(r.scan_generation, 0);
+        assert_eq!(r.kind, RootKind::Fixed);
     }
 }

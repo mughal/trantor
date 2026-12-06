@@ -5,6 +5,26 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — Phase 1 storage
+- `trantor-storage`: migration `0002_core_index` (roots, files, path
+  history, trigram filename index, job queue, migration log) and a `Store`
+  with one writer and a read pool implementing `RootRepository`,
+  `FileRepository`, `JobQueue` and `SearchRepository` (filename/path
+  search with root, state, extension, size and date filters).
+- Resumable scan generations: interrupted scans resume their generation and
+  checkpoint; files become `missing` only after a completed scan; offline
+  roots change no file rows.
+- Rename detection by stable file identity with path history.
+- Durable job queue: dedupe keys, priorities, leases with expiry, retry
+  backoff, checkpoints, cancellation.
+- `trantor doctor` reports storage as implemented; full integrity check also
+  verifies foreign keys and the filename index.
+
+### Changed
+- Contract v2: `RootId`/`FileId`/`ChunkId`/`JobId` are `i64` row ids
+  (ADR-0002 §4); `DiscoverySink` takes `DiscoveredFile`; `ScanRoot` has a
+  `kind`; new repository ports (see ADR-0011 addendum).
+
 ### Added — Phase 0 skeleton and contracts
 - Cargo workspace with the twelve crates from `SPEC.md` §4 (Rust 1.95, edition 2024).
 - `trantor-domain`: typed IDs, root policy, file/chunk/search/job DTOs, event

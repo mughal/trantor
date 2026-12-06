@@ -18,11 +18,18 @@ pub struct Migration {
 }
 
 /// All migrations, in order. Append only; never edit a merged migration.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_placeholder",
-    sql: include_str!("../migrations/0001_placeholder.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_placeholder",
+        sql: include_str!("../migrations/0001_placeholder.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_core_index",
+        sql: include_str!("../migrations/0002_core_index.sql"),
+    },
+];
 
 /// Highest schema version this build knows.
 #[must_use]
@@ -53,17 +60,43 @@ pub(crate) fn apply(conn: &mut Connection, migrations: &[Migration]) -> TrantorR
             ),
         ));
     }
-    let mut applied = 0;
+    let mut applied: Vec<&Migration> = Vec::new();
     for m in migrations.iter().filter(|m| m.version > current) {
         let tx = conn.transaction().map_err(to_err)?;
         tx.execute_batch(m.sql)
             .map_err(|e| TrantorError::storage(format!("migration {} failed: {e}", m.name)))?;
+        applied.push(m);
+        record_applied(&tx, &applied)?;
         tx.pragma_update(None, "user_version", m.version)
             .map_err(to_err)?;
         tx.commit().map_err(to_err)?;
-        applied += 1;
     }
-    Ok(applied)
+    Ok(applied.len())
+}
+
+/// Record migrations applied in this run in `schema_migrations`, once that
+/// table exists (it is created by migration 2).
+fn record_applied(conn: &Connection, applied: &[&Migration]) -> TrantorResult<()> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(to_err)?;
+    if !exists {
+        return Ok(());
+    }
+    let now = crate::clock::system_now_ms();
+    for m in applied {
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at, app_version) \
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![m.version, m.name, now, env!("CARGO_PKG_VERSION")],
+        )
+        .map_err(to_err)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -83,6 +116,50 @@ mod tests {
         assert_eq!(migrate(&mut conn).expect("first"), MIGRATIONS.len());
         assert_eq!(migrate(&mut conn).expect("second"), 0);
         assert_eq!(current_version(&conn).expect("v"), latest_version());
+    }
+
+    #[test]
+    fn applied_migrations_are_recorded() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate(&mut conn).expect("migrate");
+        let rows: Vec<(u32, String, i64)> = conn
+            .prepare("SELECT version, name, applied_at FROM schema_migrations ORDER BY version")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(rows.len(), MIGRATIONS.len());
+        for (row, m) in rows.iter().zip(MIGRATIONS) {
+            assert_eq!((row.0, row.1.as_str()), (m.version, m.name));
+            assert!(row.2 > 0, "{} has no timestamp", m.name);
+        }
+    }
+
+    #[test]
+    fn upgrade_from_v1_keeps_settings() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        apply(&mut conn, &MIGRATIONS[..1]).expect("v1");
+        conn.execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES ('theme', '\"dark\"', 'x')",
+            [],
+        )
+        .expect("seed");
+        assert_eq!(migrate(&mut conn).expect("upgrade"), MIGRATIONS.len() - 1);
+        let v: String = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'theme'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("setting kept");
+        assert_eq!(v, "\"dark\"");
+        let fk_errors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .expect("fk check");
+        assert_eq!(fk_errors, 0);
     }
 
     #[test]

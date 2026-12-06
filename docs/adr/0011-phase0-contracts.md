@@ -17,7 +17,9 @@ types independently.
    `trantor-jobs` from the §3 diagram is not a separate crate yet; job DTOs live
    in `trantor-domain::job` and the queue will live in `trantor-storage`.
 2. **`trantor-domain` owns all shared contracts** and depends on no Trantor crate:
-   - Typed UUID IDs: `RootId`, `FileId`, `ChunkId`, `JobId`, `EventId`.
+   - Typed IDs: `RootId`, `FileId`, `ChunkId`, `JobId` wrap the SQLite row id
+     (`i64`) per ADR-0002 §4 (changed in contract v2, Phase 1); `EventId` stays
+     a UUID because events are created before persistence.
    - Roots: `ScanRoot`, `RootPolicy` (defaults per ADR-0007: symlinks recorded
      not followed, hidden files included, network roots opt-in, common cache and
      secret directories excluded), `RootState`.
@@ -35,7 +37,10 @@ types independently.
      `#[non_exhaustive]`, maps from `std::io::Error`, and defines retryability.
    - `CancelToken` for cooperative cancellation.
    - Port traits (`ports`): `FileEnumerator`, `ChangeSource`, `DiscoverySink`,
-     `EventSink`, `ContentExtractor`, `Embedder`, `SearchRepository`.
+     `EventSink`, `ContentExtractor`, `Embedder`, `SearchRepository`; from
+     contract v2 also `RootRepository`, `FileRepository` and `JobQueue`
+     (implemented by `trantor-storage`), with `DiscoverySink` taking
+     `DiscoveredFile` (storage assigns `FileId`).
 3. **Ports return `TrantorResult<T>`, not `anyhow::Result`**, so the UI and
    scheduler can act on `ErrorKind` (status label, retry, offline handling).
    Ports are synchronous and take a `CancelToken`; async can be added per port
@@ -88,3 +93,20 @@ deleting `%LOCALAPPDATA%\Trantor\data` fully rolls back.
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
 `cargo test --workspace`, and the Windows CI workflow (`.github/workflows/ci.yml`).
+
+## Addendum: contract v2 (Phase 1 storage, 2026-12-06)
+
+- `RootId`, `FileId`, `ChunkId`, `JobId` are `i64` newtypes (ADR-0002 §4
+  made this decision; this records it in the contract). IDs are assigned by
+  the database, so `ScanRoot::new(path)` is replaced by `NewRoot::new(path)`
+  (persisted with `RootRepository::add_root`) and `ScanRoot::from_new`.
+- `ScanRoot` gains `kind: RootKind`; `NewRoot` carries `VolumeInfo`
+  (ADR-0007 §1, §6).
+- `DiscoverySink::accept_batch` takes `Vec<DiscoveredFile>`: what the walker
+  knows (path, relative path, identity, size, times, state, skip reason).
+  Storage resolves it to a `FileRecord`, including rename detection.
+- `JobRecord` gains `checkpoint` so a re-leased job can resume. `JobCounts`
+  added.
+- New ports `RootRepository`, `FileRepository`, `JobQueue` and DTOs
+  `ScanSession`, `UpsertOutcome`, `PathChange`, `Coverage`.
+- `CONTRACT_VERSION` = 2; JSON fixtures updated (IDs are JSON numbers).

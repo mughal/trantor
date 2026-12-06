@@ -10,6 +10,10 @@ repository.workspace = true
 [dependencies]
 trantor-domain.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

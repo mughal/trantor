@@ -29,6 +29,7 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+unicode-normalization = "0.1"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 tempfile = "3"

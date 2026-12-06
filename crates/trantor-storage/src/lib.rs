@@ -1,11 +1,31 @@
 //! SQLite persistence for Trantor.
 //!
 //! This crate is the **only** place the database schema is defined
-//! (`SPEC.md` §4 boundary rules). Phase 0 provides connection setup and the
-//! migration framework with a placeholder migration; repositories arrive with
-//! the storage workstream.
+//! (`SPEC.md` §4 boundary rules, ADR-0002). It provides:
+//!
+//! - [`Store`]: the index database (one writer, a pool of readers, WAL).
+//! - Implementations of the `trantor-domain` repository ports on `Store`:
+//!   [`RootRepository`], [`FileRepository`], [`JobQueue`] and
+//!   [`SearchRepository`] (filename/path search), plus [`ScanSink`], the
+//!   [`DiscoverySink`] a scanner writes into.
+//! - Versioned, embedded migrations ([`migrations`]).
 
+pub mod clock;
+mod codec;
+mod files;
+pub mod jobs;
 pub mod migrations;
+pub mod paths;
+mod roots;
+mod search;
+mod store;
+
+pub use clock::{Clock, ManualClock};
+pub use files::{ScanSink, ScanTotals};
+pub use store::{Store, StoreOptions};
+pub use trantor_domain::ports::{
+    DiscoverySink, FileRepository, JobQueue, RootRepository, SearchRepository,
+};
 
 use rusqlite::Connection;
 use std::path::Path;
@@ -37,9 +57,13 @@ pub fn open_in_memory() -> TrantorResult<Connection> {
     Ok(conn)
 }
 
-fn configure(conn: &Connection, wal: bool) -> TrantorResult<()> {
+pub(crate) fn configure(conn: &Connection, wal: bool) -> TrantorResult<()> {
     conn.busy_timeout(BUSY_TIMEOUT).map_err(to_err)?;
     conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(to_err)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(to_err)?;
+    conn.pragma_update(None, "cache_size", -65_536)
         .map_err(to_err)?;
     if wal {
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -80,12 +104,12 @@ pub fn integrity_check(conn: &Connection) -> TrantorResult<()> {
     }
 }
 
-/// Implementation status reported by `trantor doctor`: the migration framework
-/// exists, repositories arrive in Phase 1.
+/// Implementation status reported by `trantor doctor`: Phase 1 schema and
+/// repositories are implemented.
 pub const STATUS: trantor_domain::ports::CrateStatus = trantor_domain::ports::CrateStatus {
     name: env!("CARGO_PKG_NAME"),
     phase: 1,
-    implemented: false,
+    implemented: true,
 };
 
 pub(crate) fn to_err(e: rusqlite::Error) -> TrantorError {

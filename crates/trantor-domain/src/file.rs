@@ -94,6 +94,58 @@ pub struct FileRecord {
     pub last_seen_generation: u64,
 }
 
+/// What the enumerator knows about a file before it is persisted. The
+/// storage layer resolves it to an existing [`FileRecord`] (by path, then by
+/// stable identity for renames) or creates a new one and assigns the
+/// [`FileId`]. Pipeline stage, extractor status and hash are owned by storage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredFile {
+    /// Absolute path as returned by the OS.
+    pub path: PathBuf,
+    /// Path relative to the root, using `/` separators.
+    pub rel_path: String,
+    pub identity: Option<FileIdentity>,
+    pub size_bytes: u64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub modified_at: Option<Timestamp>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub created_at: Option<Timestamp>,
+    /// Lowercase extension without the dot, if any.
+    pub extension: Option<String>,
+    pub mime: Option<String>,
+    /// `Present`, or `Unreadable`/`Excluded` with a reason. `Missing` and
+    /// `Offline` are never reported by a scan.
+    pub state: FileState,
+    /// Why the file is unreadable or metadata-only (e.g. "access denied",
+    /// "sensitive name"); `None` for ordinary files.
+    pub skip_reason: Option<String>,
+}
+
+impl DiscoveredFile {
+    /// A present file with only path information filled in.
+    pub fn new(path: impl Into<PathBuf>, rel_path: impl Into<String>) -> Self {
+        let rel_path = rel_path.into();
+        let extension = rel_path
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.rsplit_once('.'))
+            .filter(|(stem, _)| !stem.is_empty())
+            .map(|(_, e)| e.to_lowercase());
+        Self {
+            path: path.into(),
+            rel_path,
+            identity: None,
+            size_bytes: 0,
+            modified_at: None,
+            created_at: None,
+            extension,
+            mime: None,
+            state: FileState::Present,
+            skip_reason: None,
+        }
+    }
+}
+
 impl FileRecord {
     /// File name component of `display_path`.
     #[must_use]

@@ -66,6 +66,19 @@ pub struct JobRecord {
     #[serde(with = "time::serde::rfc3339::option")]
     pub lease_expires_at: Option<Timestamp>,
     pub last_error: Option<crate::TrantorError>,
+    /// Opaque progress saved by the last worker, so a re-leased job resumes.
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+}
+
+/// Number of jobs per status, for the health panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCounts {
+    pub queued: u64,
+    pub running: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub cancelled: u64,
 }
 
 #[cfg(test)]
@@ -74,7 +87,7 @@ mod tests {
 
     #[test]
     fn dedupe_key_distinguishes_versions() {
-        let f = FileId::new();
+        let f = FileId::new(9);
         let a = JobKind::ExtractContent {
             file_id: f,
             extraction_version: 1,

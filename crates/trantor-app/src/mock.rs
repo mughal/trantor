@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use time::macros::datetime;
 use trantor_domain::{
     ErrorKind, ExtractorStatus, FileId, FileRecord, FileState, HashState, IndexStage, MatchKind,
-    RootId, RootState, ScanRoot, SearchHit, SearchMode, SearchPage, SearchRequest, TrantorError,
-    TrantorResult,
+    NewRoot, RootId, RootState, ScanRoot, SearchHit, SearchMode, SearchPage, SearchRequest,
+    TrantorError, TrantorResult,
 };
 
 /// Mock application backed by a fixed synthetic file list.
@@ -32,7 +32,7 @@ impl MockApp {
     /// A mock with one synthetic root and a handful of synthetic files.
     #[must_use]
     pub fn with_sample_data() -> Self {
-        let mut root = ScanRoot::new("C:/TrantorDemo");
+        let mut root = ScanRoot::from_new(RootId::new(1), NewRoot::new("C:/TrantorDemo"));
         root.state = RootState::Idle;
         root.scan_generation = 1;
         let samples: &[(&str, u64, FileState)] = &[
@@ -54,7 +54,8 @@ impl MockApp {
         ];
         let files = samples
             .iter()
-            .map(|(rel, size, state)| sample_file(&root, rel, *size, *state))
+            .zip(1..)
+            .map(|((rel, size, state), id)| sample_file(&root, FileId::new(id), rel, *size, *state))
             .collect();
         Self {
             roots: vec![root],
@@ -64,9 +65,9 @@ impl MockApp {
     }
 }
 
-fn sample_file(root: &ScanRoot, rel: &str, size: u64, state: FileState) -> FileRecord {
+fn sample_file(root: &ScanRoot, id: FileId, rel: &str, size: u64, state: FileState) -> FileRecord {
     FileRecord {
-        id: FileId::new(),
+        id,
         root_id: root.id,
         path: root.path.join(rel),
         display_path: rel.to_owned(),
@@ -271,7 +272,9 @@ mod tests {
         assert!(app.is_paused());
         app.resume_indexing().expect("resume");
         assert!(!app.is_paused());
-        let err = app.request_rescan(RootId::new()).expect_err("unknown root");
+        let err = app
+            .request_rescan(RootId::new(999))
+            .expect_err("unknown root");
         assert_eq!(err.kind, ErrorKind::NotFound);
     }
 }
