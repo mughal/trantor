@@ -1,6 +1,6 @@
 # ADR-0011: Phase 0 public contracts and crate boundaries
 
-- **Status:** Proposed (frozen once the Phase 0 PR merges)
+- **Status:** Accepted (2026-12-06)
 - **Owner:** Workstream A (contracts & integration)
 - **Date:** 2026-12-06
 
