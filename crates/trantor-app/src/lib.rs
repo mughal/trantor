@@ -107,6 +107,36 @@ pub struct SemanticStatus {
     pub embedded: u64,
     /// Chunks still waiting for one.
     pub pending: u64,
+    /// True while semantic search is off and the user has not said "not
+    /// now": the UI should show the [`semantic_copy`] offer (first run,
+    /// then a gentle banner until dismissed).
+    pub offer: bool,
+}
+
+/// User-facing wording about semantic search, shared by the desktop and
+/// the CLI so the explanation is the same everywhere. Plain words, no
+/// jargon: what it does, what it costs, and that it stays private.
+pub mod semantic_copy {
+    pub const TITLE: &str = "Search by meaning, not just exact words";
+    pub const PITCH: &str = "Trantor can understand what your documents are about. \
+With the free search model installed, a search for \"pump pressure problems\" also \
+finds a report that only says \"the reservoir pump lost pressure\", and \"money spent \
+over plan\" finds your budget overrun sheet. Without it, Trantor still finds files by \
+name and by the exact words inside them.";
+    pub const PRIVACY: &str = "The model is downloaded once (about 134 MB) from \
+Hugging Face and then runs entirely on this computer. Your files never leave it, \
+and nothing about you is sent.";
+    pub const WHY_SEPARATE: &str = "It is a separate download so the Trantor app \
+stays small and you choose whether you want it.";
+    pub const DOWNLOAD_BUTTON: &str = "Download search model (134 MB)";
+    pub const NOT_NOW_BUTTON: &str = "Not now";
+    pub const OWN_MODEL: &str = "Advanced: use your own ONNX embedding model folder \
+(model.onnx and tokenizer.json).";
+    pub const AFTER_DOWNLOAD: &str = "Done. Trantor is now reading your documents for \
+meaning in the background; results get better as it goes. You can keep searching \
+meanwhile.";
+    pub const SETTINGS_HINT: &str = "You can download it later from Settings, \
+Semantic search.";
 }
 
 /// Commands the UI and CLI may issue. Implementations must never block the
@@ -156,6 +186,11 @@ pub trait AppCommands: Send + Sync {
         Err(trantor_domain::TrantorError::unsupported(
             "semantic search is not in this build",
         ))
+    }
+    /// The user chose "Not now" on the semantic search offer; stop showing
+    /// it (Settings still offers the download).
+    fn dismiss_semantic_offer(&self) -> TrantorResult<()> {
+        Ok(())
     }
     /// Turn semantic search off (vectors stay on disk until re-enabled).
     fn disable_semantic(&self) -> TrantorResult<()> {

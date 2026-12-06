@@ -559,6 +559,13 @@ impl AppCommands for LocalApp {
     }
 
     #[cfg(feature = "semantic")]
+    fn dismiss_semantic_offer(&self) -> TrantorResult<()> {
+        self.shared
+            .store
+            .set_setting(crate::semantic::OFFER_DISMISSED, Some("1"))
+    }
+
+    #[cfg(feature = "semantic")]
     fn disable_semantic(&self) -> TrantorResult<()> {
         self.shared.semantic.choose(&self.shared.store, None)
     }

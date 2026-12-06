@@ -23,6 +23,8 @@ use trantor_storage::{NamespaceId, SemanticHit, Store};
 
 /// Setting key holding the [`ModelChoice`] as JSON.
 pub const SETTING: &str = "semantic.model";
+/// Setting key set when the user dismissed the download offer.
+pub const OFFER_DISMISSED: &str = "semantic.offer_dismissed";
 /// Chunks embedded per batch.
 const BATCH: u32 = 16;
 
@@ -120,6 +122,7 @@ impl Engine {
             download_bytes: model.download_size(),
             embedded: 0,
             pending: 0,
+            offer: false,
         };
         if !trantor_storage::vectors_available() {
             st.state = SemanticState::Unavailable;
@@ -148,6 +151,8 @@ impl Engine {
             st.state = SemanticState::Ready;
         } else if inner.choice.is_some() {
             st.state = SemanticState::Loading;
+        } else {
+            st.offer = !matches!(store.setting(OFFER_DISMISSED), Ok(Some(_)));
         }
         st
     }

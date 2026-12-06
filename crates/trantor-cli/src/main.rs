@@ -270,7 +270,10 @@ fn model(app: &LocalApp, command: ModelCommand) -> TrantorResult<ExitCode> {
     let state = match &s.state {
         SemanticState::Unavailable => "not in this build".to_owned(),
         SemanticState::Off => format!(
-            "off (run `trantor-cli model download` to fetch the {} MB English model)",
+            "off\n\n{}\n\n{}\n\n{}\nRun `trantor-cli model download` to fetch it ({} MB).",
+            trantor_app::semantic_copy::TITLE,
+            trantor_app::semantic_copy::PITCH,
+            trantor_app::semantic_copy::PRIVACY,
             s.download_bytes / 1_000_000
         ),
         SemanticState::Downloading { done, total } => {
