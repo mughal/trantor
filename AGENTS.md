@@ -32,7 +32,7 @@ Build an open-source, Windows-first, Rust-native desktop application named **Tra
 
 **First establish a shared integration spine** (Phase 0): compile-ready domain types, interface traits, schema migrations, sample fixtures, CI. Freeze public contracts via PR. Do not unleash multiple agents to define incompatible types independently.
 
-Then branch in parallel. Each coding agent owns one bounded crate group and creates a PR against `develop`; an integration agent owns cross-crate wiring. Use separate worktrees/branches, never have two agents edit the same checkout or migration file simultaneously.
+Then branch in parallel. Each coding agent owns one bounded crate group and creates a PR against `master`; an integration agent owns cross-crate wiring. Use separate worktrees/branches, never have two agents edit the same checkout or migration file simultaneously.
 
 | Agent | Ownership | Inputs | Deliverables | Dependencies |
 |---|---|---|---|---|
