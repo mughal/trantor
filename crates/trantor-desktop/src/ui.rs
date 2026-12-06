@@ -12,7 +12,7 @@ use egui_extras::{Column, TableBuilder};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use trantor_app::facts::{FileFacts, file_facts};
-use trantor_app::{AppCommands, BrowseOrder, FileCategory, LocalApp};
+use trantor_app::{AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp};
 use trantor_desktop::state::{DesktopState, ListItem, View};
 use trantor_domain::{FileId, FileState, RootState, Timestamp};
 
@@ -97,6 +97,32 @@ fn human_size(n: u64) -> String {
     } else {
         format!("{v:.1} {}", UNITS[u])
     }
+}
+
+/// Accent for duplicate markers.
+const DUP_COLOR: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
+
+/// What a dashboard tile click hit.
+enum TileClick {
+    None,
+    Open,
+    Duplicates,
+}
+
+fn dup_hover(d: DuplicateStat, pending: u64) -> String {
+    let mut s = format!(
+        "{} sets of identical files, {} files in all. Removing the extra copies would free {}. Click to list them.",
+        with_thousands(d.sets),
+        with_thousands(d.files),
+        human_size(d.extra_bytes)
+    );
+    if pending > 0 {
+        s.push_str(&format!(
+            "\nStill checking {} files.",
+            with_thousands(pending)
+        ));
+    }
+    s
 }
 
 fn with_thousands(n: u64) -> String {
@@ -359,6 +385,8 @@ impl TrantorApp {
             View::Dashboard => place,
             View::Category(c) => format!("{place}  ›  {}", c.label()),
             View::Search => format!("Search results in {place}"),
+            View::Duplicates(None) => format!("{place}  ›  Duplicates"),
+            View::Duplicates(Some(c)) => format!("{place}  ›  {}  ›  Duplicates", c.label()),
         }
     }
 
@@ -439,6 +467,26 @@ impl TrantorApp {
                     }
                 });
             }
+            let all = self.state.dupes.all;
+            if all.sets > 0 || self.state.dupes.pending > 0 {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter()
+                        .circle_stroke(rect.center(), 4.5, Stroke::new(1.5, DUP_COLOR));
+                    let selected = self.state.view == View::Duplicates(None);
+                    if ui
+                        .selectable_label(
+                            selected,
+                            format!("Duplicates  ({})", with_thousands(all.sets)),
+                        )
+                        .on_hover_text(dup_hover(all, self.state.dupes.pending))
+                        .clicked()
+                    {
+                        self.state.show_duplicates(None);
+                    }
+                });
+            }
             ui.add_space(10.0);
             ui.separator();
             let paused = self.state.app().is_paused();
@@ -476,6 +524,7 @@ impl TrantorApp {
                             ("Unreadable / offline", h.inaccessible),
                             ("Skipped", h.skipped),
                             ("Failed scans", h.failed),
+                            ("Waiting for duplicate check", h.duplicates_pending),
                         ] {
                             ui.label(label);
                             ui.label(with_thousands(v));
@@ -559,15 +608,48 @@ impl TrantorApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &c in row {
-                    if self.tile(ui, c, Vec2::new(w, h), total) {
-                        clicked = Some(c);
+                    match self.tile(ui, c, Vec2::new(w, h), total) {
+                        TileClick::None => {}
+                        TileClick::Open => clicked = Some((c, false)),
+                        TileClick::Duplicates => clicked = Some((c, true)),
                     }
                 }
             });
             ui.add_space(gap);
         }
-        if let Some(c) = clicked {
-            self.state.show_category(c);
+        match clicked {
+            Some((c, false)) => self.state.show_category(c),
+            Some((c, true)) => self.state.show_duplicates(Some(c)),
+            None => {}
+        }
+        let all = self.state.dupes.all;
+        let pending = self.state.dupes.pending;
+        if all.sets > 0 || pending > 0 {
+            ui.horizontal(|ui| {
+                if all.sets > 0
+                    && ui
+                        .link(format!(
+                            "{} files have identical copies ({} sets, {} could be freed)",
+                            with_thousands(all.files),
+                            with_thousands(all.sets),
+                            human_size(all.extra_bytes)
+                        ))
+                        .clicked()
+                {
+                    self.state.show_duplicates(None);
+                }
+                if pending > 0 {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "checking {} files for duplicates…",
+                            with_thousands(pending)
+                        ))
+                        .weak(),
+                    );
+                }
+            });
+            ui.add_space(8.0);
         }
         ui.add_space(6.0);
         ui.label(RichText::new("Recently modified").strong());
@@ -594,9 +676,11 @@ impl TrantorApp {
         }
     }
 
-    /// A colorful clickable count tile. Returns true when clicked.
-    fn tile(&self, ui: &mut egui::Ui, c: FileCategory, size: Vec2, total: u64) -> bool {
+    /// A colorful clickable count tile, with a smaller duplicates badge in
+    /// the top-right corner when the type has identical copies.
+    fn tile(&self, ui: &mut egui::Ui, c: FileCategory, size: Vec2, total: u64) -> TileClick {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let dup = self.state.dupes.get(c);
         let color = category_color(c);
         let hovered = resp.hovered();
         let fill = if hovered {
@@ -640,23 +724,79 @@ impl TrantorApp {
                 white,
             );
         }
-        if hovered {
-            p.rect_stroke(
+        // Duplicates badge: registered after the tile, so it is on top and
+        // takes the click.
+        let mut badge_clicked = false;
+        let mut badge_hovered = false;
+        if dup.sets > 0 {
+            let galley = p.layout_no_wrap(
+                format!(
+                    "{} duplicate{}",
+                    with_thousands(dup.sets),
+                    if dup.sets == 1 { "" } else { "s" }
+                ),
+                egui::FontId::proportional(13.0),
+                color,
+            );
+            let pill = egui::Rect::from_min_size(
+                rect.right_top() + Vec2::new(-16.0 - galley.size().x - 16.0, 12.0),
+                galley.size() + Vec2::new(16.0, 8.0),
+            );
+            let b = ui
+                .interact(pill, resp.id.with("dupes"), Sense::click())
+                .on_hover_text(dup_hover(dup, 0))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            badge_hovered = b.hovered();
+            badge_clicked = b.clicked();
+            let p = ui.painter();
+            p.rect_filled(
+                pill,
+                CornerRadius::same(10),
+                if badge_hovered {
+                    white
+                } else {
+                    white.gamma_multiply(0.85)
+                },
+            );
+            p.galley(pill.min + Vec2::new(8.0, 4.0), galley, color);
+        }
+        if hovered && !badge_hovered {
+            ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(12),
                 Stroke::new(2.0, white),
                 egui::StrokeKind::Inside,
             );
         }
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
+        let clicked = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
+        if badge_clicked {
+            TileClick::Duplicates
+        } else if clicked {
+            TileClick::Open
+        } else {
+            TileClick::None
+        }
     }
 
     fn file_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let shown = self.state.items.len() as u64;
-            let mut label = if shown < self.state.total {
+            let dupes = matches!(self.state.view, View::Duplicates(_));
+            let mut label = if dupes {
+                let mut l = format!(
+                    "{} files in {} sets of identical copies, {} could be freed",
+                    with_thousands(self.state.total),
+                    with_thousands(self.state.dup_sets),
+                    human_size(self.state.dup_extra_bytes)
+                );
+                if shown < self.state.total {
+                    l.push_str(&format!(" (showing the largest {})", with_thousands(shown)));
+                }
+                l
+            } else if shown < self.state.total {
                 format!(
                     "Showing {} of {} files",
                     with_thousands(shown),
@@ -670,7 +810,11 @@ impl TrantorApp {
                 )
             };
             if self.state.index_incomplete {
-                label.push_str("  (index still catching up)");
+                label.push_str(if dupes {
+                    "  (still checking files, more may appear)"
+                } else {
+                    "  (index still catching up)"
+                });
             }
             ui.label(label);
             if matches!(self.state.view, View::Category(_)) {
@@ -701,6 +845,21 @@ impl TrantorApp {
             ui.label(RichText::new("No file names match.").weak());
             return;
         }
+        if let View::Duplicates(_) = self.state.view
+            && self.state.items.is_empty()
+        {
+            ui.add_space(20.0);
+            ui.label(
+                RichText::new(if self.state.dupes.pending > 0 {
+                    "No identical copies found yet. Files are still being checked."
+                } else {
+                    "No identical copies found."
+                })
+                .weak(),
+            );
+            return;
+        }
+        let dupes = matches!(self.state.view, View::Duplicates(_));
         let items = self.state.items.clone();
         let folder_header = if self.state.view == View::Search {
             "Folder, or text found"
@@ -713,10 +872,10 @@ impl TrantorApp {
         let mut clicked = None;
         let mut double = None;
         let mut table = TableBuilder::new(ui)
-            .striped(true)
+            .striped(!dupes)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(26.0))
+            .column(Column::exact(if dupes { 70.0 } else { 26.0 }))
             .column(Column::remainder().at_least(180.0).clip(true))
             .column(
                 Column::initial(220.0)
@@ -731,7 +890,8 @@ impl TrantorApp {
         }
         table
             .header(22.0, |mut h| {
-                for t in ["", "Name", folder_header, "Size", "Modified"] {
+                let first = if dupes { "Set" } else { "" };
+                for t in [first, "Name", folder_header, "Size", "Modified"] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -742,8 +902,21 @@ impl TrantorApp {
                     let i = row.index();
                     let item = &items[i];
                     row.set_selected(selected == Some(i));
+                    let set_start = dupes && (i == 0 || items[i - 1].dup_set != item.dup_set);
+                    row.set_overline(set_start && i > 0);
                     row.col(|ui| {
                         badge(ui, item.category, 18.0);
+                        if set_start && let Some(set) = item.dup_set {
+                            ui.label(
+                                RichText::new(format!("#{set} ×{}", item.dup_copies))
+                                    .color(DUP_COLOR)
+                                    .strong(),
+                            )
+                            .on_hover_text(format!(
+                                "{} identical copies of this file",
+                                item.dup_copies
+                            ));
+                        }
                     });
                     row.col(|ui| {
                         let mut t = RichText::new(&item.name);
@@ -900,6 +1073,31 @@ impl TrantorApp {
                 });
         }
         self.preview_facts(ui, item);
+        let copies: Vec<ListItem> = self.state.other_copies().into_iter().cloned().collect();
+        if !copies.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("Identical copies ({} more)", copies.len()))
+                    .color(DUP_COLOR)
+                    .strong(),
+            );
+            for c in &copies {
+                let shown = if c.folder.is_empty() {
+                    c.name.clone()
+                } else {
+                    format!("{}/{}", c.folder, c.name)
+                };
+                if ui
+                    .link(shown)
+                    .on_hover_text(c.path.display().to_string())
+                    .clicked()
+                    && let Some(i) = self.state.items.iter().position(|x| x.file_id == c.file_id)
+                {
+                    self.state.selected = Some(i);
+                    self.scroll_to_selected = true;
+                }
+            }
+        }
         ui.add_space(6.0);
         ui.label(RichText::new("Location").weak());
         ui.add(egui::Label::new(item.path.display().to_string()).wrap());
@@ -1211,7 +1409,10 @@ impl eframe::App for TrantorApp {
                 .min_size(170.0)
                 .show(ui, |ui| self.nav(ui));
         }
-        let preview = matches!(self.state.view, View::Category(_) | View::Search)
+        let preview = self
+            .state
+            .view
+            .is_list()
             .then(|| self.state.selected_item().cloned())
             .flatten();
         if let Some(item) = preview {
@@ -1239,7 +1440,7 @@ impl eframe::App for TrantorApp {
                 View::Dashboard => {
                     egui::ScrollArea::vertical().show(ui, |ui| self.dashboard(ui));
                 }
-                View::Category(_) | View::Search => self.file_list(ui),
+                View::Category(_) | View::Search | View::Duplicates(_) => self.file_list(ui),
             }
         });
         self.folders_window(&ctx);

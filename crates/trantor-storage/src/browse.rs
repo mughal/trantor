@@ -34,7 +34,7 @@ pub enum ListOrder {
     Largest,
 }
 
-fn where_clause(filter: &ListFilter) -> (String, Vec<Value>) {
+pub(crate) fn where_clause(filter: &ListFilter) -> (String, Vec<Value>) {
     let mut conds = vec![VISIBLE.to_owned()];
     let mut params = Vec::new();
     if let Some(r) = filter.root {

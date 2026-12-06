@@ -5,6 +5,33 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — exact duplicate files on the dashboard
+- Background duplicate check: files that share their size with another
+  file are SHA-256 hashed (a file with a unique size cannot have a copy),
+  smallest first, in 1 MiB chunks, whenever no scan is waiting. Pause and
+  shutdown stop it mid-file. Hashing is incremental: a rescan that sees a
+  change clears the hash and re-queues the file. Size and modification time
+  must be the same before and after reading. Cloud-only placeholders,
+  sensitive names, links and system files are never opened; files skipped
+  only for text extraction (not a document type, too large) are hashed.
+  Unreadable files are recorded once and not retried until they change.
+- `trantor-storage` migration `0004_duplicates`: `hash_failures` table, a
+  trigger that clears a failure when the file changes, and an index on
+  `files.size`. New methods `pending_hash`, `pending_hash_count`,
+  `save_hash`, `mark_hash_failed`, `duplicate_rows`, `list_duplicates`.
+- `trantor-app`: `dupes::hash_batch`, `AppCommands::duplicate_counts` and
+  `list_duplicates`, `DuplicateCounts`/`DuplicateStat`, and
+  `IndexHealth::duplicates_pending`.
+- Desktop: each file-type tile shows a small "N duplicates" badge (sets of
+  identical copies within that type). Clicking it lists every file in
+  those sets, largest first, copies of a set together and numbered
+  ("#3 ×2"), with how much space the extra copies use. The dashboard and
+  side bar also link to duplicates of every type. The preview pane lists a
+  file's other copies. Nothing is ever deleted or moved.
+
+Migration: databases at schema v3 upgrade to v4 automatically; existing
+files are checked in the background after the upgrade.
+
 ### Changed — desktop polish
 - The window sizes itself to the screen's work area on the first frame
   (accounts for display scaling and the taskbar), so the footer is always

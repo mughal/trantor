@@ -356,7 +356,7 @@ pub(crate) fn chunk_row(
 }
 
 /// The file row still describes the bytes that were read, and is eligible.
-fn still_current(
+pub(crate) fn still_current(
     tx: &rusqlite::Transaction<'_>,
     id: FileId,
     size: i64,

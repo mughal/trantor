@@ -5,16 +5,41 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
-    AppCommands, BrowseOrder, BrowseRequest, CategoryCounts, FileCategory, IndexHealth,
-    suggested_folders,
+    AppCommands, BrowseOrder, BrowseRequest, CategoryCounts, DuplicateCounts, FileCategory,
+    IndexHealth, suggested_folders,
 };
 use trantor_domain::{
-    FileId, FileRecord, FileState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
+    FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
     SearchRequest, Timestamp,
 };
 
 /// Rows shown per listing page.
 pub const PAGE_SIZE: u32 = 200;
+
+/// Rows loaded for a duplicates listing (the storage maximum).
+pub const DUP_PAGE_SIZE: u32 = 500;
+
+/// Give each run of equal hashes a set number (1-based) and copy count.
+fn number_sets(rows: Vec<(ListItem, Option<String>)>) -> Vec<ListItem> {
+    let mut out: Vec<ListItem> = Vec::with_capacity(rows.len());
+    let mut last: Option<String> = None;
+    let mut set = 0u32;
+    let mut start = 0usize;
+    for (mut item, hash) in rows {
+        if hash.is_none() || hash != last {
+            set += 1;
+            start = out.len();
+            last = hash;
+        }
+        item.dup_set = Some(set);
+        out.push(item);
+        let copies = u32::try_from(out.len() - start).unwrap_or(u32::MAX);
+        for i in &mut out[start..] {
+            i.dup_copies = copies;
+        }
+    }
+    out
+}
 
 /// How long a footer confirmation stays visible.
 const NOTICE_FOR: Duration = Duration::from_secs(6);
@@ -30,6 +55,17 @@ pub enum View {
     Category(FileCategory),
     /// Results of the search box.
     Search,
+    /// Files that have byte-identical copies, grouped by copy set: of one
+    /// type, or of every type (`None`).
+    Duplicates(Option<FileCategory>),
+}
+
+impl View {
+    /// Views that show a file list with a preview pane.
+    #[must_use]
+    pub const fn is_list(self) -> bool {
+        matches!(self, Self::Category(_) | Self::Search | Self::Duplicates(_))
+    }
 }
 
 /// One row of a file listing, from either a search hit or a browse result.
@@ -51,6 +87,10 @@ pub struct ListItem {
     pub excerpt: Option<String>,
     /// Where in the document the content match is ("page 3", "sheet Q1").
     pub location: Option<String>,
+    /// Copy set this file belongs to in a duplicates listing (1-based).
+    pub dup_set: Option<u32>,
+    /// Files in that set.
+    pub dup_copies: u32,
 }
 
 fn describe(p: &Provenance) -> Option<String> {
@@ -94,6 +134,8 @@ impl ListItem {
             match_kind: None,
             excerpt: None,
             location: None,
+            dup_set: None,
+            dup_copies: 0,
         }
     }
 
@@ -115,6 +157,8 @@ impl ListItem {
             match_kind: Some(h.match_kind),
             location: h.provenance.as_ref().and_then(describe),
             excerpt: h.excerpt,
+            dup_set: None,
+            dup_copies: 0,
         }
     }
 }
@@ -152,6 +196,11 @@ pub struct DesktopState<A: AppCommands> {
     /// Most recently modified files for the dashboard.
     pub recent: Vec<ListItem>,
     pub counts: CategoryCounts,
+    /// Duplicate sets per file type for the selected folder(s).
+    pub dupes: DuplicateCounts,
+    /// Sets in the open duplicates listing, and bytes the extra copies use.
+    pub dup_sets: u64,
+    pub dup_extra_bytes: u64,
     pub roots: Vec<ScanRoot>,
     pub health: IndexHealth,
     pub index_incomplete: bool,
@@ -195,6 +244,9 @@ impl<A: AppCommands> DesktopState<A> {
             selected: None,
             recent: Vec::new(),
             counts: CategoryCounts::default(),
+            dupes: DuplicateCounts::default(),
+            dup_sets: 0,
+            dup_extra_bytes: 0,
             roots: Vec::new(),
             health: IndexHealth::default(),
             index_incomplete: false,
@@ -251,6 +303,13 @@ impl<A: AppCommands> DesktopState<A> {
         if let Some(c) = self.report(self.app.category_counts(self.root_filter)) {
             self.counts = c;
         }
+        let dupes_before = self.dupes.all;
+        if let Some(d) = self.report(self.app.duplicate_counts(self.root_filter)) {
+            self.dupes = d;
+        }
+        if self.dupes.all != dupes_before && matches!(self.view, View::Duplicates(_)) {
+            self.reload();
+        }
         if self.folders_open {
             self.load_root_files();
         }
@@ -297,6 +356,7 @@ impl<A: AppCommands> DesktopState<A> {
             View::Dashboard => self.load_recent(),
             View::Category(c) => self.load_category(c),
             View::Search => self.load_search(),
+            View::Duplicates(c) => self.load_duplicates(c),
         }
         self.selected = keep
             .and_then(|id| self.items.iter().position(|i| i.file_id == id))
@@ -335,6 +395,58 @@ impl<A: AppCommands> DesktopState<A> {
                 .collect();
             self.index_incomplete = self.health.scanning.is_some();
         }
+    }
+
+    fn load_duplicates(&mut self, c: Option<FileCategory>) {
+        let req = BrowseRequest {
+            root: self.root_filter,
+            category: c,
+            order: BrowseOrder::Largest,
+            offset: 0,
+            limit: DUP_PAGE_SIZE,
+        };
+        if let Some(page) = self.report(self.app.list_duplicates(&req)) {
+            self.total = page.total_files;
+            self.dup_sets = page.total_sets;
+            self.dup_extra_bytes = page.extra_bytes;
+            self.items = number_sets(
+                page.files
+                    .into_iter()
+                    .map(|f| {
+                        let hash = match &f.content_hash {
+                            HashState::Hashed(h) => Some(h.clone()),
+                            _ => None,
+                        };
+                        (ListItem::from_record(f, &self.roots), hash)
+                    })
+                    .collect(),
+            );
+            self.index_incomplete = self.dupes.pending > 0 || self.health.scanning.is_some();
+        }
+    }
+
+    /// Open the duplicates list for one file type, or for every type.
+    pub fn show_duplicates(&mut self, c: Option<FileCategory>) {
+        self.query.clear();
+        self.view = View::Duplicates(c);
+        self.selected = None;
+        self.load_duplicates(c);
+        self.selected = (!self.items.is_empty()).then_some(0);
+    }
+
+    /// The other copies of the selected file (same set), for the preview.
+    #[must_use]
+    pub fn other_copies(&self) -> Vec<&ListItem> {
+        let Some(sel) = self.selected_item() else {
+            return Vec::new();
+        };
+        let Some(set) = sel.dup_set else {
+            return Vec::new();
+        };
+        self.items
+            .iter()
+            .filter(|i| i.dup_set == Some(set) && i.file_id != sel.file_id)
+            .collect()
     }
 
     fn load_search(&mut self) {
@@ -662,6 +774,57 @@ mod tests {
         assert!(s.folders_open);
         let id = s.roots[0].id;
         assert_eq!(s.root_files.get(&id), Some(&6), "missing file not counted");
+    }
+
+    #[test]
+    fn duplicate_rows_are_numbered_by_set() {
+        let s = state();
+        let base = ListItem::from_record(
+            s.app()
+                .list_files(&BrowseRequest::default())
+                .expect("list")
+                .files[0]
+                .clone(),
+            &s.roots,
+        );
+        let rows = ["aa", "aa", "aa", "bb", "bb"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let mut it = base.clone();
+                it.file_id = FileId(i as i64);
+                (it, Some(h.to_owned()))
+            })
+            .collect();
+        let items = number_sets(rows);
+        let sets: Vec<_> = items.iter().map(|i| (i.dup_set, i.dup_copies)).collect();
+        assert_eq!(
+            sets,
+            [
+                (Some(1), 3),
+                (Some(1), 3),
+                (Some(1), 3),
+                (Some(2), 2),
+                (Some(2), 2)
+            ]
+        );
+        let mut s = s;
+        s.items = items;
+        s.selected = Some(3);
+        let others: Vec<_> = s.other_copies().iter().map(|i| i.file_id).collect();
+        assert_eq!(others, [FileId(4)]);
+    }
+
+    #[test]
+    fn duplicates_view_opens_even_when_empty() {
+        let mut s = state();
+        s.show_duplicates(Some(FileCategory::Images));
+        assert_eq!(s.view, View::Duplicates(Some(FileCategory::Images)));
+        assert!(s.items.is_empty());
+        assert_eq!(s.dup_sets, 0);
+        assert!(s.view.is_list());
+        s.cancel();
+        assert_eq!(s.view, View::Dashboard);
     }
 
     #[test]

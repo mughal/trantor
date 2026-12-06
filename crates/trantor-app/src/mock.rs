@@ -6,7 +6,7 @@
 //! mistakes it for real content or semantic search.
 
 use crate::browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
-use crate::{AppCommands, IndexHealth};
+use crate::{AppCommands, DuplicateCounts, DuplicatePage, IndexHealth};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::macros::datetime;
@@ -217,6 +217,15 @@ impl AppCommands for MockApp {
             .take(request.limit as usize)
             .collect();
         Ok(BrowsePage { files, total })
+    }
+
+    /// The mock has no file contents, so it never reports duplicates.
+    fn duplicate_counts(&self, _root: Option<RootId>) -> TrantorResult<DuplicateCounts> {
+        Ok(DuplicateCounts::default())
+    }
+
+    fn list_duplicates(&self, _request: &BrowseRequest) -> TrantorResult<DuplicatePage> {
+        Ok(DuplicatePage::default())
     }
 
     fn index_health(&self) -> TrantorResult<IndexHealth> {

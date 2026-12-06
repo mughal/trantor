@@ -3596,6 +3596,7 @@ dependencies = [
  "dirs",
  "image",
  "lopdf",
+ "sha2",
  "tempfile",
  "time",
  "trantor-domain",

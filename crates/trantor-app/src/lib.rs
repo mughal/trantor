@@ -7,6 +7,7 @@
 
 pub mod browse;
 pub mod content;
+pub mod dupes;
 pub mod facts;
 pub mod local;
 pub mod mock;
@@ -15,9 +16,11 @@ pub mod scan;
 pub mod suggest;
 
 pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
+pub use dupes::{DuplicateCounts, DuplicateStat};
 pub use local::{LocalApp, LocalOptions};
 pub use mock::MockApp;
 pub use suggest::{FolderSuggestion, suggested_folders};
+pub use trantor_storage::DuplicatePage;
 
 use std::path::Path;
 use trantor_domain::ports::CrateStatus;
@@ -51,6 +54,10 @@ pub struct IndexHealth {
     /// Documents whose text could not be read (password, unsupported
     /// format, damaged, too large); still found by name.
     pub documents_unreadable: u64,
+    /// Files waiting to be checked for exact duplicates (same-size files
+    /// not hashed yet). Not part of [`Self::is_complete`]: search does not
+    /// depend on it.
+    pub duplicates_pending: u64,
 }
 
 impl IndexHealth {
@@ -83,6 +90,12 @@ pub trait AppCommands: Send + Sync {
     fn category_counts(&self, root: Option<RootId>) -> TrantorResult<CategoryCounts>;
     /// List files without a text query (dashboard drill-down).
     fn list_files(&self, request: &BrowseRequest) -> TrantorResult<BrowsePage>;
+    /// Byte-identical duplicate sets per file-type category, for one root or
+    /// all. Grows while files are still being checked (`pending`).
+    fn duplicate_counts(&self, root: Option<RootId>) -> TrantorResult<DuplicateCounts>;
+    /// Files that have a byte-identical copy within the request's root and
+    /// category, copies of each set adjacent, largest files first.
+    fn list_duplicates(&self, request: &BrowseRequest) -> TrantorResult<DuplicatePage>;
     fn index_health(&self) -> TrantorResult<IndexHealth>;
     fn pause_indexing(&self) -> TrantorResult<()>;
     fn resume_indexing(&self) -> TrantorResult<()>;

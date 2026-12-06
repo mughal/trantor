@@ -7,6 +7,7 @@
 //! progress cooperatively; the job is re-queued and resumes on Resume.
 
 use crate::browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
+use crate::dupes::DuplicateCounts;
 use crate::scan::{RootWalker, ScanProgress, ScanReport, default_walker, scan_root};
 use crate::{AppCommands, IndexHealth};
 use std::path::Path;
@@ -19,7 +20,7 @@ use trantor_domain::{
     CancelToken, ErrorKind, JobKind, JobRecord, NewRoot, RootId, RootState, ScanRoot, SearchPage,
     SearchRequest, TrantorError, TrantorResult,
 };
-use trantor_storage::{ListFilter, ListOrder, Store};
+use trantor_storage::{DuplicatePage, ListFilter, ListOrder, Store};
 
 /// How long a leased scan job stays ours without a renewal.
 const LEASE: Duration = Duration::from_secs(120);
@@ -211,9 +212,10 @@ fn worker_loop(shared: &Shared) {
         }
         match shared.store.lease(&shared.owner, LEASE) {
             Ok(Some(job)) => run_job(shared, job),
-            // No scan waiting: extract document text, a batch at a time so a
-            // new scan request or a pause is picked up quickly.
-            Ok(None) => match run_extraction(shared) {
+            // No scan waiting: extract document text and check files for
+            // duplicates, a batch at a time so a new scan request or a
+            // pause is picked up quickly.
+            Ok(None) => match run_extraction(shared).and_then(|n| Ok(n + run_hashing(shared)?)) {
                 Ok(n) if n > 0 => {}
                 Ok(_) => shared.sleep(Duration::from_secs(2)),
                 Err(e) => {
@@ -233,6 +235,39 @@ fn run_extraction(shared: &Shared) -> TrantorResult<u32> {
     let stop = || shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire);
     let report = crate::content::extract_batch(&shared.store, &CancelToken::new(), &stop)?;
     Ok(report.processed())
+}
+
+fn run_hashing(shared: &Shared) -> TrantorResult<u32> {
+    let stop = || shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire);
+    Ok(crate::dupes::hash_batch(&shared.store, &stop)?.processed())
+}
+
+/// Storage filter for a root and dashboard category.
+fn filter_for(root: Option<RootId>, category: Option<FileCategory>) -> ListFilter {
+    let mut filter = ListFilter {
+        root,
+        ..ListFilter::default()
+    };
+    match category {
+        None => {}
+        Some(FileCategory::Others) => {
+            filter.exclude_extensions = FileCategory::all_known_extensions();
+        }
+        Some(c) => {
+            filter.extensions = Some(c.extensions().iter().map(|e| (*e).to_owned()).collect());
+        }
+    }
+    filter
+}
+
+fn check_limit(limit: u32) -> TrantorResult<()> {
+    if limit == 0 || limit > SearchRequest::MAX_LIMIT {
+        return Err(TrantorError::new(
+            ErrorKind::InvalidInput,
+            format!("limit must be 1..={}", SearchRequest::MAX_LIMIT),
+        ));
+    }
+    Ok(())
 }
 
 fn set_error(shared: &Shared, e: Option<String>) {
@@ -346,25 +381,8 @@ impl AppCommands for LocalApp {
     }
 
     fn list_files(&self, request: &BrowseRequest) -> TrantorResult<BrowsePage> {
-        if request.limit == 0 || request.limit > SearchRequest::MAX_LIMIT {
-            return Err(TrantorError::new(
-                ErrorKind::InvalidInput,
-                format!("limit must be 1..={}", SearchRequest::MAX_LIMIT),
-            ));
-        }
-        let mut filter = ListFilter {
-            root: request.root,
-            ..ListFilter::default()
-        };
-        match request.category {
-            None => {}
-            Some(FileCategory::Others) => {
-                filter.exclude_extensions = FileCategory::all_known_extensions();
-            }
-            Some(c) => {
-                filter.extensions = Some(c.extensions().iter().map(|e| (*e).to_owned()).collect());
-            }
-        }
+        check_limit(request.limit)?;
+        let filter = filter_for(request.root, request.category);
         let order = match request.order {
             BrowseOrder::Recent => ListOrder::Recent,
             BrowseOrder::Name => ListOrder::Name,
@@ -375,6 +393,21 @@ impl AppCommands for LocalApp {
                 .store
                 .list_files(&filter, order, request.offset, request.limit)?;
         Ok(BrowsePage { files, total })
+    }
+
+    fn duplicate_counts(&self, root: Option<RootId>) -> TrantorResult<DuplicateCounts> {
+        let store = &self.shared.store;
+        let mut counts = DuplicateCounts::from_rows(&store.duplicate_rows(root)?);
+        counts.pending = store.pending_hash_count()?;
+        Ok(counts)
+    }
+
+    fn list_duplicates(&self, request: &BrowseRequest) -> TrantorResult<DuplicatePage> {
+        check_limit(request.limit)?;
+        let filter = filter_for(request.root, request.category);
+        self.shared
+            .store
+            .list_duplicates(&filter, request.offset, request.limit)
     }
 
     fn index_health(&self) -> TrantorResult<IndexHealth> {
@@ -419,6 +452,7 @@ impl AppCommands for LocalApp {
             documents_pending: docs.pending,
             documents_indexed: docs.extracted,
             documents_unreadable: docs.not_extracted,
+            duplicates_pending: store.pending_hash_count()?,
         })
     }
 

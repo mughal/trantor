@@ -14,6 +14,7 @@ mod browse;
 pub mod clock;
 mod codec;
 mod content;
+mod dupes;
 mod files;
 pub mod jobs;
 pub mod migrations;
@@ -25,6 +26,7 @@ mod store;
 pub use browse::{ListFilter, ListOrder};
 pub use clock::{Clock, ManualClock};
 pub use content::{ContentCounts, ContentInfo, ContentMeta, ExtractOutcome, NewExtraction};
+pub use dupes::{DuplicatePage, DuplicateRow, HASHABLE_SKIP_REASONS};
 pub use files::{ScanSink, ScanTotals};
 pub use store::{Store, StoreOptions};
 pub use trantor_domain::ports::{
