@@ -1,0 +1,24 @@
+[package]
+name = "trantor-cli"
+description = "Trantor command-line interface: version, diagnostics (doctor) and Phase 0 placeholder commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "trantor-cli"
+path = "src/main.rs"
+
+[dependencies]
+trantor-domain.workspace = true
+trantor-app.workspace = true
+trantor-storage.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

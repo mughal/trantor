@@ -14,3 +14,4 @@ Each nontrivial decision gets `docs/adr/NNNN-short-name.md` with: Status / Conte
 | 0008 | Proposed | Windows portable ZIP vs optional installer and signing |
 | 0009 | Proposed | OCR and optional model distribution policy |
 | 0010 | Proposed | Reverse-image match classification and threshold calibration |
+| [0011](adr/0011-phase0-contracts.md) | Proposed | Phase 0 public contracts, crate boundaries, migration ownership |

@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes are recorded here. The project is pre-release; versions
+below `0.1.0` carry no compatibility promise.
+
+## [Unreleased]
+
+### Added — Phase 0 skeleton and contracts
+- Cargo workspace with the twelve crates from `SPEC.md` §4 (Rust 1.95, edition 2024).
+- `trantor-domain`: typed IDs, root policy, file/chunk/search/job DTOs, event
+  envelope, error taxonomy, cancellation token and port traits, with frozen
+  JSON contract fixtures.
+- `trantor-storage`: SQLite connection setup (WAL, foreign keys, busy timeout),
+  forward-only migration runner, placeholder migration `0001`.
+- `trantor-app`: `AppCommands` API, `MockApp` over synthetic data, capability
+  report, per-user data directory policy (`TRANTOR_DATA_DIR` override).
+- `trantor-cli`: `--version`, `doctor [--check-database]`, mock `search`.
+- `trantor-desktop` (`trantor` binary): egui window with search, keyboard
+  selection, index health and pause/resume over mock data.
+- Stub crates for fs, extract, embed, search, integrity, vision and llm.
+- Windows CI: fmt, clippy (`-D warnings`), tests, release build, CLI smoke
+  test, MSRV check.
+- ADR-0011 for Phase 0 contracts and boundaries; synthetic fixture corpus.

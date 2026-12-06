@@ -1,0 +1,15 @@
+{
+  "query": "budget_final2",
+  "mode": "filename",
+  "filters": {
+    "roots": ["6f1c1a7e-3b0a-4d8e-9a43-2a5f0c9d1e01"],
+    "extensions": ["xlsx"],
+    "modified_after": "2025-01-01T00:00:00Z",
+    "modified_before": null,
+    "min_size_bytes": null,
+    "max_size_bytes": 10485760,
+    "include_non_present": false
+  },
+  "offset": 0,
+  "limit": 50
+}

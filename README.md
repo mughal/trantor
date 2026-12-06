@@ -4,7 +4,7 @@
 
 Trantor is a planned Windows-first, open-source, Rust-native desktop application that continuously indexes user-approved directories, supports fast filename and content search, local semantic and reverse-image discovery, change history and optional file-integrity verification. An optional LLM can explain locally retrieved results; core search and indexing do not require the network.
 
-> This repository starter contains **specifications and implementation instructions**, not an implemented application. Do not advertise features as available until corresponding phase gates pass.
+> **Status: Phase 0 (skeleton and contracts).** The workspace builds and the CLI and desktop window run, but only over synthetic mock data. No real indexing or search exists yet. Do not advertise features as available until corresponding phase gates pass.
 
 ## Start here
 
@@ -33,16 +33,43 @@ Trantor is a planned Windows-first, open-source, Rust-native desktop application
 3. Assign Phase 0 from `AGENTS.md` to the first development model.
 4. After it produces the workspace, have an integration owner review and merge contracts before running agents in parallel.
 
-Suggested commands after Phase 0 actually exists:
+## Building (Phase 0)
+
+Requires Rust 1.95 or newer.
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
 ```
 
-No `cargo` command is expected to work against this specification-only starter until Phase 0 creates `Cargo.toml`.
+Try it:
+
+```powershell
+cargo run -p trantor-cli -- --version
+cargo run -p trantor-cli -- doctor                   # offline self-checks
+cargo run -p trantor-cli -- doctor --check-database  # also creates/migrates the per-user DB
+cargo run -p trantor-cli -- search budget            # synthetic mock data only
+cargo run -p trantor-desktop                         # native window over mock data
+```
+
+The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
+(override with `TRANTOR_DATA_DIR`). The core builds without optional
+capabilities via `cargo build -p trantor-app --no-default-features`.
+
+### Crates
+
+| Crate | Role | Status |
+|---|---|---|
+| `trantor-domain` | Shared IDs, DTOs, errors, events, port traits | Phase 0 contract |
+| `trantor-app` | Command API, mock app, capability report | Mock |
+| `trantor-storage` | SQLite setup and migrations (schema owner) | Migration framework only |
+| `trantor-cli` | `trantor-cli` binary | `--version`, `doctor`, mock `search` |
+| `trantor-desktop` | `trantor` GUI binary (egui) | Mock search window |
+| `trantor-fs`, `-extract`, `-search`, `-embed`, `-integrity`, `-vision`, `-llm` | Feature crates | Stubs |
+
+See [`docs/adr/0011-phase0-contracts.md`](docs/adr/0011-phase0-contracts.md) for the contract decisions.
 
 ## Privacy and security promise (design objective)
 

@@ -1,0 +1,14 @@
+[package]
+name = "trantor-llm"
+description = "Optional OpenAI-compatible completion adapter for Trantor (opt-in, consent-bound)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+trantor-domain.workspace = true
+
+[lints]
+workspace = true

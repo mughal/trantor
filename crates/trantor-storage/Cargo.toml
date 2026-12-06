@@ -1,0 +1,18 @@
+[package]
+name = "trantor-storage"
+description = "SQLite persistence for Trantor: connection setup, versioned migrations, repositories. Sole owner of the database schema."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+trantor-domain.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

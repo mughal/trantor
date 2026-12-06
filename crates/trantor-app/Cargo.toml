@@ -1,0 +1,32 @@
+[package]
+name = "trantor-app"
+description = "Use-case orchestration and the typed application command API shared by the Trantor GUI and CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+default = ["semantic", "integrity", "vision", "llm"]
+# Optional capabilities. The core (filename/content search) must build and run
+# with `--no-default-features`.
+semantic = ["dep:trantor-embed"]
+integrity = ["dep:trantor-integrity"]
+vision = ["dep:trantor-vision"]
+llm = ["dep:trantor-llm"]
+
+[dependencies]
+trantor-domain.workspace = true
+trantor-storage.workspace = true
+trantor-fs.workspace = true
+trantor-extract.workspace = true
+trantor-search.workspace = true
+trantor-embed = { workspace = true, optional = true }
+trantor-integrity = { workspace = true, optional = true }
+trantor-vision = { workspace = true, optional = true }
+trantor-llm = { workspace = true, optional = true }
+time.workspace = true
+
+[lints]
+workspace = true

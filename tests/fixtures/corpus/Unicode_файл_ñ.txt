@@ -1,0 +1,1 @@
+Synthetic file with a Unicode name, used to test path handling.

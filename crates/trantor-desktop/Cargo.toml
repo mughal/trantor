@@ -1,0 +1,25 @@
+[package]
+name = "trantor-desktop"
+description = "Trantor native desktop GUI (egui/eframe). Phase 0 shell over mock application commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "trantor"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+# The native window. Disable for headless builds/tests of the view-model.
+gui = ["dep:eframe"]
+
+[dependencies]
+trantor-domain.workspace = true
+trantor-app.workspace = true
+eframe = { workspace = true, optional = true }
+
+[lints]
+workspace = true

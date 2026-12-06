@@ -1,0 +1,2 @@
+Synthetic note: the SCADA pressure telemetry for pump station 7 was sampled every
+five seconds during the commissioning test. Readings stayed within tolerance.

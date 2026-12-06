@@ -1,0 +1,15 @@
+{
+  "id": "9d2f7b61-0c55-4f0e-b1d6-7a8e9f0a1b03",
+  "schema_version": 1,
+  "occurred_at": "2026-03-14T09:30:00Z",
+  "source": "watcher",
+  "event": {
+    "type": "file_changed",
+    "file_id": "0b8e4f43-79a4-4a7a-8f5b-5d3c2a1b0c02",
+    "root_id": "6f1c1a7e-3b0a-4d8e-9a43-2a5f0c9d1e01",
+    "path": "C:/TrantorFixtures/finance/budget_final3.xlsx",
+    "previous_path": "C:/TrantorFixtures/finance/budget_final2.xlsx",
+    "change": "renamed",
+    "verification": "observed"
+  }
+}
