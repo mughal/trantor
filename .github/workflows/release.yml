@@ -1,0 +1,135 @@
+# Build the Windows binaries on GitHub's own runner and publish them as a
+# release.
+#
+# Nothing here uploads a file built on a developer's machine: push a tag and
+# GitHub compiles the tagged commit itself, so the exe people download and the
+# source they can read are the same thing.
+#
+#   git tag v0.0.1 && git push origin v0.0.1
+#
+# Assets (SPEC "Release workflow"):
+#   trantor.exe                    the desktop app, the file the website links to
+#   trantor.exe.sha256             its checksum, one line
+#   trantor-windows-x64.zip        portable ZIP: trantor.exe + trantor-cli.exe + README
+#   checksums.txt                  SHA-256 of every file above
+#
+# The embedding model is never bundled: the app downloads it only when the user
+# asks (ADR-0004).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # Lets you try the whole thing from the Actions tab before tagging anything.
+  workflow_dispatch:
+
+permissions:
+  contents: write      # create the release and upload to it
+  id-token: write      # sign the provenance attestation
+  attestations: write  # record it
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: Windows x64 release
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      # A tag must name the version Cargo.toml carries, so the exe's
+      # `--version` and the release title never disagree.
+      - name: Check tag matches the workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
+          $version = $line.Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            Write-Error "Tag $env:GITHUB_REF_NAME does not match workspace version $version"
+            exit 1
+          }
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --release --locked -p trantor-desktop -p trantor-cli
+
+      - name: Smoke test CLI
+        shell: pwsh
+        env:
+          TRANTOR_DATA_DIR: ${{ runner.temp }}\trantor-data
+        run: |
+          ./target/release/trantor-cli.exe --version
+          ./target/release/trantor-cli.exe doctor --check-database
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The checksum is what someone compares against before running it:
+      #   Get-FileHash .\trantor.exe
+      - name: Package and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, pkg | Out-Null
+          Copy-Item target/release/trantor.exe dist/
+          Copy-Item target/release/trantor.exe, target/release/trantor-cli.exe, README.md pkg/
+          Compress-Archive -Path pkg/* -DestinationPath dist/trantor-windows-x64.zip
+          $exeHash = (Get-FileHash dist/trantor.exe -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  trantor.exe" | Out-File -Encoding ascii dist/trantor.exe.sha256
+          $lines = foreach ($f in "trantor.exe", "trantor-windows-x64.zip") {
+            "$((Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower())  $f"
+          }
+          $lines | Out-File -Encoding ascii dist/checksums.txt
+          Get-Content dist/checksums.txt
+
+      # Free for public repositories. Records which workflow, which commit and
+      # which runner produced these exact files, verifiable with
+      #   gh attestation verify trantor.exe -R mughal/trantor
+      # Non-blocking: a release should not be lost to drift in the action.
+      - name: Attest the build
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-path: |
+            dist/trantor.exe
+            dist/trantor-windows-x64.zip
+
+      # The website reads the first 64-character hex word of the notes as the
+      # exe's SHA-256, so the template puts trantor.exe's hash first.
+      - name: Release notes
+        shell: pwsh
+        run: |
+          $sha = (Get-Content dist/trantor.exe.sha256).Split(" ")[0]
+          $notes = Get-Content .github/release-notes.md -Raw
+          $notes = $notes.Replace("__SHA256__", $sha).Replace("__REPO__", $env:GITHUB_REPOSITORY)
+          $notes | Out-File -Encoding utf8 notes.md
+
+      # A tag publishes. A manual run just leaves the files on the run page, so
+      # the whole thing can be tried without creating a release.
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME --title "Trantor $env:GITHUB_REF_NAME" --notes-file notes.md --generate-notes dist/trantor.exe dist/trantor.exe.sha256 dist/trantor-windows-x64.zip dist/checksums.txt
+
+      - name: Keep the build on the run page
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trantor-windows-x64
+          path: dist/*
