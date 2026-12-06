@@ -106,3 +106,15 @@ All of these are policy defaults stored per root in `policy_json`. Changing a de
 - [ ] Unplug removable root mid-scan: root `offline`, zero files marked missing; replug at a new letter: prompt, then path rewrite without re-extraction.
 - [ ] Network root refused without the explicit toggle.
 - [ ] 300-character path and Unicode/odd names indexed and openable.
+
+## Implementation notes (Phase 1 scanner, 2026-12-06)
+
+What `trantor-fs` does today where it differs from or narrows the decision above:
+
+- `PathPolicy` lives in `trantor-fs` for now; moving it to `trantor-domain` (so query filters share it) is a contract change for Workstream A.
+- `RootPolicy` has no include globs yet, and its `exclude_globs` hold both the default soft excludes and user rules, so layers 2 and 3 are one list. The scanner adds a few extra soft excludes (`*.tmp`, `~$*`, `Thumbs.db`, `.venv`, app caches) that can be turned off together in `ScanOptions`. `bin`/`obj` under Visual Studio projects are not excluded yet.
+- SYSTEM attribute: files are recorded as `excluded` with reason `system file`; folders are skipped only when they are also HIDDEN, because a SYSTEM-only folder is usually a user folder with a custom icon.
+- Excluded entries are not recorded. A previously indexed file that becomes excluded turns `missing` after the next completed scan until the exclusion-purge job exists.
+- Removable drives are reported as `fixed` (needs `GetDriveTypeW`; offline handling does not depend on it). `ScanRoot` does not carry the volume serial, so "same letter, different drive" is not detected yet; a missing folder is treated as offline.
+- Network detection: UNC paths, and mapped drive letters by resolving the path to `\\?\UNC\...`.
+- File identity on Windows opens each file with no data access (`file-id`), never for cloud placeholders or links.

@@ -5,6 +5,26 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — Phase 1 folder scanner
+- `trantor-fs`: `Scanner` implements `FileEnumerator` with a deterministic,
+  depth-first walk (children sorted by name), batched `DiscoverySink` writes
+  and checkpoints after every stored batch; `walk_session` resumes after a
+  checkpoint without reopening finished subtrees; `scan_root` runs
+  begin/walk/complete and handles pause, cancel and offline roots.
+- ADR-0007 rules: built-in hard deny list (system folders, credential
+  stores, browser profiles, `.ssh`, password vaults, Trantor's data dir),
+  root exclusion globs plus extra soft excludes (gitignore-style,
+  case-insensitive on Windows), hidden-file policy, SYSTEM files skipped,
+  links recorded but not followed (opt-in follow within root with loop
+  protection), network roots refused without `allow_network`, unreadable
+  folders recorded and the walk continues, a vanished root never completes.
+- Content profile (ADR-0003 §8 draft): every file is recorded by name and
+  metadata; only documents, PDFs and images (or the root's
+  `content_extensions`) are left eligible for content work. Others, cloud-only
+  placeholders, sensitive names and oversize files carry a `skip_reason`.
+- `inspect_root(path)` returns the root kind (UNC and mapped network drives
+  detected) and volume serial for add-root.
+
 ### Added — Phase 1 storage
 - `trantor-storage`: migration `0002_core_index` (roots, files, path
   history, trigram filename index, job queue, migration log) and a `Store`

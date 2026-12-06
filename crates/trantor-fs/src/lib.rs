@@ -1,10 +1,36 @@
-//! Filesystem enumeration, exclusion rules, directory watching and reconciliation for Trantor.
+//! Filesystem enumeration and exclusion rules for Trantor (workstream B).
 //!
-//! **Phase 0 stub.** Owned by workstream B (Filesystem); real implementation lands in
-//! Phase 1 (see `ROADMAP.md`). Will implement `FileEnumerator` and `ChangeSource` from `trantor_domain::ports`. Must not touch SQLite or UI state directly.
+//! Phase 1 delivers the **scanner**: a deterministic, resumable walk of an
+//! approved root that enforces ADR-0007 and hands batches of
+//! [`DiscoveredFile`](trantor_domain::DiscoveredFile)s to a
+//! [`DiscoverySink`](trantor_domain::ports::DiscoverySink). It never touches
+//! SQLite or UI state; persistence goes through the domain ports.
 //!
-//! Until then the crate exposes only [`STATUS`] so the app and `doctor`
-//! can report the capability honestly instead of pretending it exists.
+//! - [`Scanner`] implements [`FileEnumerator`](trantor_domain::ports::FileEnumerator)
+//!   (full walk), [`Scanner::walk_session`] (resume from a checkpoint) and
+//!   [`Scanner::scan_root`] (begin, walk, complete, offline handling).
+//! - [`policy`]: hard deny list, exclusion globs, sensitive names and the
+//!   content profile (documents, PDFs and images get content work; every
+//!   other file is recorded by name and metadata only).
+//! - [`inspect_root`]: root kind (network detection) and volume identity
+//!   for add-root.
+//!
+//! Change watching (`ChangeSource`) is not implemented yet; ADR-0003 is
+//! being revised around a background process and the NTFS change journal.
+//! A watcher can reuse [`Scanner`] and [`policy::PathPolicy`] for targeted
+//! re-walks.
+
+mod driver;
+pub mod platform;
+pub mod policy;
+mod walker;
+
+pub use driver::{ScanOutcome, ScanReport};
+pub use platform::inspect_root;
+pub use policy::{ContentProfile, PathPolicy};
+pub use walker::{
+    ScanOptions, Scanner, WalkEnd, decode_checkpoint, encode_checkpoint, reasons, walk_order,
+};
 
 use trantor_domain::ports::CrateStatus;
 
@@ -12,14 +38,14 @@ use trantor_domain::ports::CrateStatus;
 pub const STATUS: CrateStatus = CrateStatus {
     name: env!("CARGO_PKG_NAME"),
     phase: 1,
-    implemented: false,
+    implemented: true,
 };
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn reports_stub_status() {
+    fn reports_implemented_status() {
         let s = super::STATUS;
-        assert_eq!((s.name, s.implemented), ("trantor-fs", false));
+        assert_eq!((s.name, s.implemented), ("trantor-fs", true));
     }
 }
