@@ -372,3 +372,56 @@ fn semantic_search_finds_meaning_with_own_model_folder() {
     req.mode = SearchMode::Hybrid;
     assert!(app.search(&req).expect("off").hits.is_empty());
 }
+
+#[cfg(feature = "semantic")]
+#[test]
+fn model_already_on_disk_is_used_without_asking() {
+    use trantor_app::SemanticState;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-embed-model");
+    let data = tempfile::tempdir().expect("data");
+    // Put a model where the built-in download would have left it.
+    let model = trantor_embed::catalog::default_model();
+    let dir = trantor_embed::download::model_dir(&data.path().join("models"), model);
+    std::fs::create_dir_all(&dir).expect("dir");
+    for f in [trantor_embed::MODEL_FILE, trantor_embed::TOKENIZER_FILE] {
+        std::fs::copy(fixture.join(f), dir.join(f)).expect("copy");
+    }
+    let cfg = trantor_embed::ModelConfig::load_dir(&fixture).expect("cfg");
+    std::fs::write(
+        dir.join(trantor_embed::CONFIG_FILE),
+        serde_json::to_string(&cfg).expect("json"),
+    )
+    .expect("write cfg");
+
+    let wait_ready = |app: &LocalApp| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let s = app.semantic_status();
+            if s.state == SemanticState::Ready {
+                assert!(!s.offer, "no download offer when the model is there");
+                return;
+            }
+            assert!(Instant::now() < deadline, "not ready: {s:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    {
+        let app = app(data.path(), true);
+        wait_ready(&app);
+        // Turning it off is remembered: the model on disk is not picked up
+        // again on the next launch.
+        app.disable_semantic().expect("off");
+    }
+    {
+        let app = app(data.path(), true);
+        let s = app.semantic_status();
+        assert_eq!(s.state, SemanticState::Off);
+        assert!(s.offer);
+        // Asking for the download again reuses the files on disk.
+        app.download_semantic_model().expect("download");
+        wait_ready(&app);
+    }
+    let app = app(data.path(), true);
+    wait_ready(&app);
+}

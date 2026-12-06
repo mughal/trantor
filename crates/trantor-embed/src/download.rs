@@ -34,6 +34,9 @@ pub fn download(
     cancel: &CancelToken,
 ) -> TrantorResult<PathBuf> {
     let dest = model_dir(models_dir, model);
+    if is_installed(models_dir, model) {
+        return Ok(dest);
+    }
     // Partial files are kept, so pressing Download again resumes.
     let tmp = models_dir.join(format!(".{}.partial", model.id));
     std::fs::create_dir_all(&tmp)?;

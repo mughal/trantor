@@ -35,6 +35,10 @@ below `0.1.0` carry no compatibility promise.
   away. The status bar shows search by meaning on the right: downloading,
   getting ready, indexing N%, ready, off or problem; clicking it opens
   Settings. A short notice says when it is ready.
+- A search model already on disk (an earlier download, or copied into the
+  `models` folder) is used on launch without offering the download again,
+  unless search by meaning was turned off. Pressing Download with the files
+  already present reuses them.
 
 ### Added — Apache-2.0 licence
 - The source is now licensed under the Apache License, Version 2.0

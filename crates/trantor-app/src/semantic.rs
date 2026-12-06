@@ -25,6 +25,9 @@ use trantor_storage::{NamespaceId, SemanticHit, Store};
 pub const SETTING: &str = "semantic.model";
 /// Setting key set when the user dismissed the download offer.
 pub const OFFER_DISMISSED: &str = "semantic.offer_dismissed";
+/// Setting key set when the user turned search by meaning off, so a model
+/// already on disk is not picked up again on the next launch.
+pub const DISABLED: &str = "semantic.disabled";
 /// Chunks embedded per batch.
 const BATCH: u32 = 16;
 
@@ -72,15 +75,30 @@ impl std::fmt::Debug for Engine {
 
 impl Engine {
     pub fn new(store: &Store, models_dir: PathBuf) -> Self {
-        let choice = store
+        let mut choice: Option<ModelChoice> = store
             .setting(SETTING)
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok());
+        // The built-in model may already be on disk (an earlier download,
+        // or copied in): use it without asking, unless the user turned
+        // search by meaning off.
+        let mut unsaved = false;
+        let model = catalog::default_model();
+        if choice.is_none()
+            && !matches!(store.setting(DISABLED), Ok(Some(_)))
+            && trantor_embed::download::is_installed(&models_dir, model)
+        {
+            choice = Some(ModelChoice::Builtin {
+                id: model.id.to_owned(),
+            });
+            unsaved = true;
+        }
         Self {
             models_dir,
             inner: Mutex::new(Inner {
                 choice,
+                unsaved,
                 ..Inner::default()
             }),
             loading: AtomicBool::new(false),
@@ -169,6 +187,7 @@ impl Engine {
             .map(|c| serde_json::to_string(c).map_err(|e| TrantorError::internal(e.to_string())))
             .transpose()?;
         store.set_setting(SETTING, json.as_deref())?;
+        store.set_setting(DISABLED, choice.is_none().then_some("1"))?;
         let mut inner = self.inner()?;
         inner.choice = choice;
         inner.unsaved = false;
@@ -249,6 +268,7 @@ impl Engine {
             let json =
                 serde_json::to_string(&c).map_err(|e| TrantorError::internal(e.to_string()))?;
             store.set_setting(SETTING, Some(&json))?;
+            store.set_setting(DISABLED, None)?;
         }
         let loaded = match self.loaded() {
             Some(l) => l,
