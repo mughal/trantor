@@ -66,6 +66,24 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Semantic (meaning-based) search model: status, download, own model.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommand {
+    /// Show the model and how many text chunks have vectors.
+    Status,
+    /// Download the built-in English model (BGE small, about 134 MB) and use it.
+    Download,
+    /// Use your own ONNX embedding model folder (model.onnx, tokenizer.json,
+    /// optional trantor-model.json).
+    Use { folder: PathBuf },
+    /// Turn semantic search off (keyword search keeps working).
+    Off,
 }
 
 #[derive(Debug, Subcommand)]
@@ -120,6 +138,7 @@ fn run(app: &LocalApp, command: Command) -> TrantorResult<ExitCode> {
             root,
             all,
         } => search(app, &query, names_only, limit, root, all),
+        Command::Model { command } => model(app, command),
     }
 }
 
@@ -186,6 +205,11 @@ fn scan(app: &LocalApp, root: Option<i64>, content: bool) -> TrantorResult<ExitC
     }
     if content {
         extract_all(app)?;
+        let n = app.embed_now(&|n| eprint!("\r  {n} text chunks embedded"))?;
+        if n > 0 {
+            eprintln!();
+            println!("semantic: {n} text chunks embedded");
+        }
     }
     Ok(if failed {
         ExitCode::FAILURE
@@ -213,6 +237,66 @@ fn extract_all(app: &LocalApp) -> TrantorResult<()> {
     Ok(())
 }
 
+fn model(app: &LocalApp, command: ModelCommand) -> TrantorResult<ExitCode> {
+    use trantor_app::SemanticState;
+    match command {
+        ModelCommand::Status => app.prepare_semantic()?,
+        ModelCommand::Download => {
+            app.download_semantic_model()?;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                match app.semantic_status().state {
+                    SemanticState::Downloading { done, total } => {
+                        eprint!("\r  {} of {} MB", done / 1_000_000, total / 1_000_000);
+                    }
+                    SemanticState::Failed(e) => {
+                        eprintln!();
+                        eprintln!("{e}");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    _ => break,
+                }
+            }
+            eprintln!();
+            app.embed_now(&|_| {})?;
+        }
+        ModelCommand::Use { folder } => {
+            app.use_semantic_model_folder(&folder)?;
+            app.embed_now(&|_| {})?;
+        }
+        ModelCommand::Off => app.disable_semantic()?,
+    }
+    let s = app.semantic_status();
+    let state = match &s.state {
+        SemanticState::Unavailable => "not in this build".to_owned(),
+        SemanticState::Off => format!(
+            "off (run `trantor-cli model download` to fetch the {} MB English model)",
+            s.download_bytes / 1_000_000
+        ),
+        SemanticState::Downloading { done, total } => {
+            format!(
+                "downloading {} of {} MB",
+                done / 1_000_000,
+                total / 1_000_000
+            )
+        }
+        SemanticState::Loading => "loading".to_owned(),
+        SemanticState::Ready => format!(
+            "ready: {} ({} chunks embedded, {} waiting)",
+            s.model_name.as_deref().unwrap_or("model"),
+            s.embedded,
+            s.pending
+        ),
+        SemanticState::Failed(e) => format!("failed: {e}"),
+    };
+    println!("semantic search: {state}");
+    Ok(if matches!(s.state, SemanticState::Failed(_)) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
 fn search(
     app: &LocalApp,
     query: &str,
@@ -224,6 +308,8 @@ fn search(
     let mut request = SearchRequest::new(query);
     if names_only {
         request.mode = SearchMode::Filename;
+    } else {
+        app.prepare_semantic()?;
     }
     request.limit = limit;
     request.filters.include_non_present = all;
@@ -240,6 +326,9 @@ fn search(
             FileState::Unreadable => " [unreadable]",
         };
         println!("{}{tag}", hit.path.display());
+        if hit.match_kind == trantor_domain::MatchKind::Semantic {
+            println!("    (similar meaning)");
+        }
         if let Some(e) = &hit.excerpt {
             let at = hit.provenance.as_ref().and_then(|p| {
                 p.page

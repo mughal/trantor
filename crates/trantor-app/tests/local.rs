@@ -313,3 +313,59 @@ fn document_text_becomes_searchable_in_background() {
     assert_eq!(health.documents_indexed, 1);
     assert_eq!(health.documents_pending, 0);
 }
+
+#[cfg(feature = "semantic")]
+#[test]
+fn semantic_search_finds_meaning_with_own_model_folder() {
+    use trantor_app::SemanticState;
+    use trantor_domain::SearchMode;
+    let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-embed-model");
+    let files = tempfile::tempdir().expect("files");
+    std::fs::write(
+        files.path().join("night_report.txt"),
+        "The reservoir pump lost pressure at night.",
+    )
+    .expect("write");
+    std::fs::write(
+        files.path().join("menu.txt"),
+        "Cake and food for the party.",
+    )
+    .expect("write");
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), true);
+    assert_eq!(app.semantic_status().state, SemanticState::Off);
+    assert!(
+        app.use_semantic_model_folder(files.path()).is_err(),
+        "not a model"
+    );
+    app.use_semantic_model_folder(&model).expect("model");
+    let root = app.add_root(files.path()).expect("add");
+    app.request_rescan(root.id).expect("rescan");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let s = app.semantic_status();
+        if s.state == SemanticState::Ready && s.embedded >= 2 && s.pending == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not ready: {s:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // "water valve" shares no word with the report, but means the same.
+    let mut req = SearchRequest::new("water valve");
+    let page = app.search(&req).expect("hybrid");
+    assert_eq!(page.mode_used, SearchMode::Hybrid);
+    assert_eq!(
+        page.hits.first().map(|h| h.file_name.as_str()),
+        Some("night_report.txt")
+    );
+    assert_eq!(page.hits[0].match_kind, MatchKind::Semantic);
+    assert!(page.hits.iter().all(|h| h.file_name != "menu.txt"));
+    req.mode = SearchMode::Keyword;
+    assert!(app.search(&req).expect("kw").hits.is_empty());
+
+    app.disable_semantic().expect("off");
+    assert_eq!(app.semantic_status().state, SemanticState::Off);
+    req.mode = SearchMode::Hybrid;
+    assert!(app.search(&req).expect("off").hits.is_empty());
+}

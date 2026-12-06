@@ -101,6 +101,14 @@ pub fn run(check_database: bool) -> Report {
                 ),
                 Err(e) => r.push(Level::Warn, "fts5", e.to_string()),
             }
+            match conn.query_row("SELECT vec_version()", [], |row| row.get::<_, String>(0)) {
+                Ok(v) => r.push(Level::Ok, "sqlite-vec", v),
+                Err(_) => r.push(
+                    Level::Warn,
+                    "sqlite-vec",
+                    "not compiled in; semantic search unavailable",
+                ),
+            }
         }
         Err(e) => r.push(Level::Fail, "migrations", e.to_string()),
     }

@@ -61,6 +61,8 @@ cargo run -p trantor-cli -- roots add D:\Work        # approve a folder (no scan
 cargo run -p trantor-cli -- scan                     # scan all approved folders, then read document text
 cargo run -p trantor-cli -- search "pump pressure"   # search names, paths and document text
 cargo run -p trantor-cli -- search --names-only budget  # file names and paths only
+cargo run -p trantor-cli -- model download           # optional: fetch the English model (~134 MB) for meaning-based search
+cargo run -p trantor-cli -- model use D:\Models\my-model  # or use your own ONNX embedding model folder
 cargo run -p trantor-cli -- roots list               # folders and their state
 cargo run -p trantor-cli -- roots remove 1           # forget a folder (files untouched)
 ```
@@ -80,6 +82,14 @@ them, with a short excerpt and the page, slide or sheet it came from.
 Password-protected, damaged, scanned (image-only) and legacy `.doc`/`.ppt`
 files are still found by name and are counted as "could not be read".
 
+Semantic (meaning-based) search is optional and off until you download the
+built-in English model (BGE small, about 134 MB, from Hugging Face; this is
+Trantor's only network access and happens only when you ask) or point
+Trantor at your own ONNX embedding model folder. Everything then runs
+offline: documents are embedded in the background and a search for "pump
+pressure problems" also finds a report that only says "the reservoir pump
+lost pressure". File-name matches always come first.
+
 The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
 (override with `TRANTOR_DATA_DIR`). The core builds without optional
 capabilities via `cargo build -p trantor-app --no-default-features`.
@@ -95,7 +105,9 @@ capabilities via `cargo build -p trantor-app --no-default-features`.
 | `trantor-cli` | `trantor-cli` binary | `doctor`, `roots`, `scan`, `search` |
 | `trantor-desktop` | `trantor` GUI binary (egui) | Explorer-style window: folders, file-type dashboard, list + preview, search, pause/resume |
 | `trantor-fs` | Folder scanner (ADR-0007 rules, resumable batches) | Phase 1 |
-| `trantor-search`, `-embed`, `-integrity`, `-vision`, `-llm` | Feature crates | Stubs |
+| `trantor-embed` | Offline ONNX text embeddings (tract), built-in model catalog and verified download, own-model folders | Phase 3 |
+| `trantor-search` | Hybrid ranking (names first, then keyword + semantic fused with RRF) | Phase 3 |
+| `trantor-integrity`, `-vision`, `-llm` | Feature crates | Stubs |
 
 See [`docs/adr/0011-phase0-contracts.md`](docs/adr/0011-phase0-contracts.md) for the contract decisions.
 

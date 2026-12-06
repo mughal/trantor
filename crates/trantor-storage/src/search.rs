@@ -34,10 +34,10 @@ use trantor_domain::{
 /// Trigram FTS needs at least three characters per term.
 const MIN_FTS_TERM_CHARS: usize = 3;
 
-struct Query {
+pub(crate) struct Query {
     /// Root, state and metadata filters (shared by name and content paths).
-    filter_sql: String,
-    filter_params: Vec<Value>,
+    pub(crate) filter_sql: String,
+    pub(crate) filter_params: Vec<Value>,
     /// Name/path match conditions.
     name_sql: String,
     name_params: Vec<Value>,
@@ -51,7 +51,7 @@ fn fts_phrase(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
 }
 
-fn build(request: &SearchRequest) -> TrantorResult<Query> {
+pub(crate) fn build(request: &SearchRequest) -> TrantorResult<Query> {
     let folded = normalize_key(request.query.trim(), true);
     let terms: Vec<String> = folded.split_whitespace().map(str::to_owned).collect();
     let f = &request.filters;

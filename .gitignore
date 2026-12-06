@@ -13,6 +13,8 @@
 /cache/
 /private-fixtures/
 *.onnx
+# Synthetic 1 KB test model (not downloaded weights), see its README.
+!tests/fixtures/tiny-embed-model/model.onnx
 *.safetensors
 *.gguf
 .DS_Store

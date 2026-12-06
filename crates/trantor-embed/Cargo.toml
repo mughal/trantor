@@ -8,8 +8,23 @@ publish.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+default = ["download"]
+# One-click download of the built-in model (explicit user action only).
+download = ["dep:ureq", "dep:sha1"]
+
 [dependencies]
 trantor-domain.workspace = true
+tract-onnx.workspace = true
+tokenizers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha1 = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

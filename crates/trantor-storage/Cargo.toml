@@ -8,6 +8,12 @@ publish.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+default = ["vectors-sqlite-vec"]
+# sqlite-vec vector tables (ADR-0002 §7). Without it semantic search reports
+# Unavailable; everything else works.
+vectors-sqlite-vec = ["dep:sqlite-vec"]
+
 [dependencies]
 trantor-domain.workspace = true
 rusqlite.workspace = true
@@ -16,9 +22,18 @@ serde_json.workspace = true
 time.workspace = true
 unicode-normalization.workspace = true
 sha2.workspace = true
+sqlite-vec = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Workspace lints, except unsafe_code is `deny` (not `forbid`) so the single
+# sqlite-vec registration call in `vectors.rs` can be allowed (ADR-0002 §7).
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

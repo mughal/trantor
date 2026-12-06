@@ -5,6 +5,32 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added — Phase 3 semantic search (ADR-0004)
+- `trantor-embed`: offline ONNX embedding with tract (pure Rust, no native
+  runtime): tokenizer.json via `tokenizers`, dynamic batch/sequence sizes,
+  CLS or mean pooling, L2 normalisation, query/passage prefixes. Built-in
+  catalog entry BGE small English v1.5 (pinned revision and SHA-256),
+  downloaded only on explicit request with checksum verification and an
+  atomic install. Any compatible model folder can be used instead
+  (`trantor-model.json` optional).
+- `trantor-storage` migration `0005_vectors_and_settings`: `vector_namespaces`,
+  content-keyed `embeddings`, `app_settings`; sqlite-vec `vec0` table per
+  namespace (exact cosine KNN), registered once via `sqlite3_auto_extension`
+  (feature `vectors-sqlite-vec`, on by default). Semantic search over-fetches
+  and applies the same root/type/date/size/state filters as keyword search
+  in SQL, retrying with a larger k when too few results survive.
+- `trantor-search`: `fuse` — file-name matches first, then Reciprocal Rank
+  Fusion of keyword and semantic results, one hit per file.
+- `trantor-app`: `Hybrid` (default) and `Semantic` modes use the model when
+  ready; the indexer embeds chunks after extraction. New commands
+  `semantic_status`, `download_semantic_model`, `cancel_semantic_download`,
+  `use_semantic_model_folder`, `disable_semantic` (default implementations
+  keep `MockApp` unchanged).
+- CLI: `model status|download|use <folder>|off`; `scan` also embeds;
+  `doctor` reports the sqlite-vec version.
+- Test fixture: a 1 KB synthetic ONNX model (`tests/fixtures/tiny-embed-model`)
+  so CI covers the whole semantic pipeline without downloads.
+
 ### Added — Apache-2.0 licence
 - The source is now licensed under the Apache License, Version 2.0
   (`LICENSE`), with a `NOTICE` that carries the copyright line and credits

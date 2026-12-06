@@ -60,6 +60,8 @@ struct Shared {
     wake_lock: Mutex<()>,
     wake: Condvar,
     owner: String,
+    #[cfg(feature = "semantic")]
+    semantic: Arc<crate::semantic::Engine>,
 }
 
 impl Shared {
@@ -117,7 +119,17 @@ impl LocalApp {
         walker: Box<dyn RootWalker>,
         options: LocalOptions,
     ) -> TrantorResult<Self> {
+        #[cfg(feature = "semantic")]
+        let semantic = Arc::new(crate::semantic::Engine::new(
+            &store,
+            store.path().map_or_else(
+                || std::env::temp_dir().join("trantor-models"),
+                crate::semantic::models_dir_for,
+            ),
+        ));
         let shared = Arc::new(Shared {
+            #[cfg(feature = "semantic")]
+            semantic,
             store,
             walker,
             paused: AtomicBool::new(false),
@@ -174,6 +186,29 @@ impl LocalApp {
         )
     }
 
+    /// Embed every chunk still waiting for a vector, in the calling thread
+    /// (CLI). Loads the chosen model first; returns chunks embedded. Zero
+    /// when semantic search is off or not compiled in.
+    pub fn embed_now(&self, on_batch: &dyn Fn(u64)) -> TrantorResult<u64> {
+        let mut total = 0u64;
+        loop {
+            let n = run_embedding(&self.shared)?;
+            if n == 0 {
+                return Ok(total);
+            }
+            total += u64::from(n);
+            on_batch(total);
+        }
+    }
+
+    /// Load the chosen semantic model in the calling thread, so the next
+    /// search can use it (CLI). No-op when off or already loaded.
+    pub fn prepare_semantic(&self) -> TrantorResult<()> {
+        #[cfg(feature = "semantic")]
+        self.shared.semantic.ensure_loaded(&self.shared.store)?;
+        Ok(())
+    }
+
     /// Last background indexing error, if any (cleared by the next success).
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
@@ -213,9 +248,12 @@ fn worker_loop(shared: &Shared) {
         match shared.store.lease(&shared.owner, LEASE) {
             Ok(Some(job)) => run_job(shared, job),
             // No scan waiting: extract document text and check files for
-            // duplicates, a batch at a time so a new scan request or a
-            // pause is picked up quickly.
-            Ok(None) => match run_extraction(shared).and_then(|n| Ok(n + run_hashing(shared)?)) {
+            // duplicates, then embed text for semantic search, a batch at a
+            // time so a new scan request or a pause is picked up quickly.
+            Ok(None) => match run_extraction(shared)
+                .and_then(|n| Ok(n + run_hashing(shared)?))
+                .and_then(|n| if n > 0 { Ok(n) } else { run_embedding(shared) })
+            {
                 Ok(n) if n > 0 => {}
                 Ok(_) => shared.sleep(Duration::from_secs(2)),
                 Err(e) => {
@@ -268,6 +306,16 @@ fn check_limit(limit: u32) -> TrantorResult<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "semantic")]
+fn run_embedding(shared: &Shared) -> TrantorResult<u32> {
+    shared.semantic.step(&shared.store)
+}
+
+#[cfg(not(feature = "semantic"))]
+fn run_embedding(_shared: &Shared) -> TrantorResult<u32> {
+    Ok(0)
 }
 
 fn set_error(shared: &Shared, e: Option<String>) {
@@ -348,7 +396,16 @@ fn run_job(shared: &Shared, job: JobRecord) {
 
 impl AppCommands for LocalApp {
     fn search(&self, request: &SearchRequest) -> TrantorResult<SearchPage> {
-        self.shared.store.find(request, &CancelToken::new())
+        let store = &self.shared.store;
+        let keyword = |r: &SearchRequest| store.find(r, &CancelToken::new());
+        #[cfg(feature = "semantic")]
+        {
+            self.shared.semantic.search(store, request, &keyword)
+        }
+        #[cfg(not(feature = "semantic"))]
+        {
+            keyword(request)
+        }
     }
 
     fn roots(&self) -> TrantorResult<Vec<ScanRoot>> {
@@ -470,6 +527,40 @@ impl AppCommands for LocalApp {
 
     fn is_paused(&self) -> bool {
         self.shared.paused.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "semantic")]
+    fn semantic_status(&self) -> crate::SemanticStatus {
+        self.shared.semantic.status(&self.shared.store)
+    }
+
+    #[cfg(feature = "semantic")]
+    fn download_semantic_model(&self) -> TrantorResult<()> {
+        self.shared.semantic.start_download()?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic")]
+    fn cancel_semantic_download(&self) {
+        self.shared.semantic.cancel_download();
+    }
+
+    #[cfg(feature = "semantic")]
+    fn use_semantic_model_folder(&self, folder: &Path) -> TrantorResult<()> {
+        self.shared.semantic.choose(
+            &self.shared.store,
+            Some(crate::semantic::ModelChoice::Folder {
+                path: std::path::absolute(folder)?,
+            }),
+        )?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic")]
+    fn disable_semantic(&self) -> TrantorResult<()> {
+        self.shared.semantic.choose(&self.shared.store, None)
     }
 
     fn request_rescan(&self, root: RootId) -> TrantorResult<()> {

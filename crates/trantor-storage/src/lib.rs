@@ -22,6 +22,7 @@ pub mod paths;
 mod roots;
 mod search;
 mod store;
+mod vectors;
 
 pub use browse::{ListFilter, ListOrder};
 pub use clock::{Clock, ManualClock};
@@ -32,6 +33,7 @@ pub use store::{Store, StoreOptions};
 pub use trantor_domain::ports::{
     DiscoverySink, FileRepository, JobQueue, RootRepository, SearchRepository,
 };
+pub use vectors::{EmbeddingCounts, NamespaceId, SemanticHit, vectors_available};
 
 use rusqlite::Connection;
 use std::path::Path;
@@ -46,6 +48,7 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Open (creating if needed) the database at `path`, apply connection
 /// pragmas and run pending migrations.
 pub fn open(path: &Path) -> TrantorResult<Connection> {
+    vectors::register();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -57,6 +60,7 @@ pub fn open(path: &Path) -> TrantorResult<Connection> {
 
 /// Open a migrated in-memory database (tests, `doctor` self-check).
 pub fn open_in_memory() -> TrantorResult<Connection> {
+    vectors::register();
     let mut conn = Connection::open_in_memory().map_err(to_err)?;
     configure(&conn, false)?;
     migrate(&mut conn)?;

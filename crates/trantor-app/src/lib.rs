@@ -13,6 +13,8 @@ pub mod local;
 pub mod mock;
 pub mod paths;
 pub mod scan;
+#[cfg(feature = "semantic")]
+pub mod semantic;
 pub mod suggest;
 
 pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
@@ -75,6 +77,38 @@ impl IndexHealth {
     }
 }
 
+/// State of semantic (meaning-based) search.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SemanticState {
+    /// Not compiled into this build.
+    #[default]
+    Unavailable,
+    /// No model chosen (the default): keyword search only.
+    Off,
+    /// The built-in model is being downloaded.
+    Downloading { done: u64, total: u64 },
+    /// A model is chosen and is being loaded.
+    Loading,
+    /// Search uses the model; documents are embedded in the background.
+    Ready,
+    /// Download or loading failed; the message says why.
+    Failed(String),
+}
+
+/// What the settings screen shows about semantic search.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SemanticStatus {
+    pub state: SemanticState,
+    /// Display name of the loaded model.
+    pub model_name: Option<String>,
+    /// Size of the built-in model download, in bytes.
+    pub download_bytes: u64,
+    /// Chunks of text with a vector.
+    pub embedded: u64,
+    /// Chunks still waiting for one.
+    pub pending: u64,
+}
+
 /// Commands the UI and CLI may issue. Implementations must never block the
 /// caller on scanning, parsing or embedding; long work is queued.
 pub trait AppCommands: Send + Sync {
@@ -101,6 +135,34 @@ pub trait AppCommands: Send + Sync {
     fn resume_indexing(&self) -> TrantorResult<()>;
     fn is_paused(&self) -> bool;
     fn request_rescan(&self, root: RootId) -> TrantorResult<()>;
+
+    /// Semantic search state (model, download progress, embedding backlog).
+    fn semantic_status(&self) -> SemanticStatus {
+        SemanticStatus::default()
+    }
+    /// Download the built-in English model (BGE small) on a background
+    /// thread and use it when it verifies. Only ever called on a user's
+    /// explicit request: this is Trantor's only network access.
+    fn download_semantic_model(&self) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "semantic search is not in this build",
+        ))
+    }
+    /// Stop a download in progress.
+    fn cancel_semantic_download(&self) {}
+    /// Use the user's own ONNX embedding model from a folder (`model.onnx`,
+    /// `tokenizer.json`, optional `trantor-model.json`).
+    fn use_semantic_model_folder(&self, _folder: &Path) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "semantic search is not in this build",
+        ))
+    }
+    /// Turn semantic search off (vectors stay on disk until re-enabled).
+    fn disable_semantic(&self) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "semantic search is not in this build",
+        ))
+    }
 }
 
 /// Status of every feature crate compiled into this build. Crates disabled by
