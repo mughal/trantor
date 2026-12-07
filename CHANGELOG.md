@@ -5,6 +5,8 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+## [0.0.4] — 2026-12-07
+
 ### Fixed
 - Document reading stopped for good on a PDF whose text had a multi-byte
   character (such as an en dash) where the text splitter starts looking
