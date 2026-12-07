@@ -190,6 +190,23 @@ impl Store {
         })
     }
 
+    /// Name of a present file that holds this chunk text (for progress
+    /// display; any one when the text is shared).
+    pub fn chunk_file_name(&self, text_hash: &[u8; 32]) -> TrantorResult<Option<String>> {
+        self.read(|conn| {
+            conn.query_row(
+                "SELECT f.name FROM chunks c \
+                 JOIN extraction_runs er ON er.id = c.extraction_run_id \
+                 JOIN files f ON f.id = er.file_id \
+                 WHERE c.text_hash = ?1 AND f.state = 'present' LIMIT 1",
+                params![text_hash.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(to_err)
+        })
+    }
+
     /// Store vectors for chunk texts, in one transaction. Already stored
     /// hashes are skipped.
     pub fn save_chunk_embeddings(

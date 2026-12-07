@@ -5,6 +5,13 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Changed
+- The status bar names the document being read and the file being indexed
+  for meaning, and says "starts after document reading" or "loading model"
+  instead of a plain spinner while the search model gets ready.
+- Search by meaning no longer waits for the duplicate check: once document
+  text is read, duplicate hashing and meaning indexing run side by side.
+
 ## [0.0.2] — 2026-12-07
 
 ### Added — optional AI service: summaries and Ask AI (ADR-0008)

@@ -1615,11 +1615,18 @@ impl TrantorApp {
             SemanticState::Loading => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Getting the search model ready…");
+                    ui.label(if self.state.health.documents_pending > 0 {
+                        "Downloaded. Waiting for document reading to finish…"
+                    } else {
+                        "Loading the search model…"
+                    });
                 });
                 ui.label(
-                    RichText::new("This starts once Trantor has finished reading new files.")
-                        .weak(),
+                    RichText::new(
+                        "Trantor reads your documents first, then loads the model (a few \
+                         seconds) and indexes them for meaning. The status bar shows progress.",
+                    )
+                    .weak(),
                 );
                 true
             }

@@ -62,6 +62,8 @@ pub struct IndexHealth {
     /// Documents whose text could not be read (password, unsupported
     /// format, damaged, too large); still found by name.
     pub documents_unreadable: u64,
+    /// Name of the document being read right now, if any.
+    pub reading: Option<String>,
     /// Files waiting to be checked for exact duplicates (same-size files
     /// not hashed yet). Not part of [`Self::is_complete`]: search does not
     /// depend on it.
@@ -113,6 +115,8 @@ pub struct SemanticStatus {
     pub embedded: u64,
     /// Chunks still waiting for one.
     pub pending: u64,
+    /// Name of a file whose text is being indexed for meaning right now.
+    pub current_file: Option<String>,
     /// True while semantic search is off and the user has not said "not
     /// now": the UI should show the [`semantic_copy`] offer (first run,
     /// then a gentle banner until dismissed).

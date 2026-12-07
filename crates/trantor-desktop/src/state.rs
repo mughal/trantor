@@ -1002,10 +1002,11 @@ impl<A: AppCommands> DesktopState<A> {
             );
         }
         if self.health.documents_pending > 0 {
-            return format!(
-                "Reading documents: {} waiting",
-                self.health.documents_pending
-            );
+            let left = self.health.documents_pending;
+            return match &self.health.reading {
+                Some(name) => format!("Reading documents ({left} left): {name}"),
+                None => format!("Reading documents: {left} waiting"),
+            };
         }
         if self.health.queued > 0 {
             return format!("{} folder scan(s) waiting", self.health.queued);
@@ -1032,14 +1033,22 @@ impl<A: AppCommands> DesktopState<A> {
                 ),
                 true,
             ),
-            SemanticState::Loading => ("Search by meaning: getting ready".to_owned(), true),
+            SemanticState::Loading if self.health.documents_pending > 0 => (
+                "Search by meaning: starts after document reading".to_owned(),
+                true,
+            ),
+            SemanticState::Loading => ("Search by meaning: loading model".to_owned(), true),
             SemanticState::Failed(_) => {
                 ("Search by meaning: problem, see Settings".to_owned(), false)
             }
             SemanticState::Ready if s.pending > 0 => {
                 let total = s.pending + s.embedded;
                 let pct = (s.embedded * 100).checked_div(total).unwrap_or(0);
-                (format!("Search by meaning: indexing {pct}%"), true)
+                let text = match &s.current_file {
+                    Some(name) => format!("Search by meaning: indexing {pct}%: {name}"),
+                    None => format!("Search by meaning: indexing {pct}%"),
+                };
+                (text, true)
             }
             SemanticState::Ready => ("Search by meaning: ready".to_owned(), false),
         };
@@ -1433,9 +1442,22 @@ mod tests {
         s.app().set(|st| st.state = SemanticState::Loading);
         s.refresh();
         assert!(!s.offer_open, "the offer closes once the download is done");
+        s.health.documents_pending = 3;
         assert_eq!(
             s.semantic_badge(),
-            Some(("Search by meaning: getting ready".into(), true))
+            Some((
+                "Search by meaning: starts after document reading".into(),
+                true
+            ))
+        );
+        s.health.reading = Some("plan.docx".into());
+        s.notice = None;
+        assert_eq!(s.status_text(), "Reading documents (3 left): plan.docx");
+        s.health.documents_pending = 0;
+        s.health.reading = None;
+        assert_eq!(
+            s.semantic_badge(),
+            Some(("Search by meaning: loading model".into(), true))
         );
         assert!(!s.model_ready_note);
         s.app().set(|st| {
@@ -1449,6 +1471,11 @@ mod tests {
         assert_eq!(
             s.semantic_badge(),
             Some(("Search by meaning: indexing 58%".into(), true))
+        );
+        s.semantic.current_file = Some("budget.xlsx".into());
+        assert_eq!(
+            s.semantic_badge(),
+            Some(("Search by meaning: indexing 58%: budget.xlsx".into(), true))
         );
         s.app().set(|st| {
             st.embedded = 100;

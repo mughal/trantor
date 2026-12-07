@@ -36,10 +36,12 @@ impl BatchReport {
 
 /// Extract up to [`BATCH`] waiting documents. `stop` is polled between
 /// files (pause, shutdown, a scan request); `cancel` stops a long parse.
+/// `on_file` gets each file name before it is read (progress display).
 pub fn extract_batch(
     store: &Store,
     cancel: &CancelToken,
     stop: &dyn Fn() -> bool,
+    on_file: &dyn Fn(&str),
 ) -> TrantorResult<BatchReport> {
     let files = store.pending_extraction(SUPPORTED_EXTENSIONS, BATCH)?;
     let mut report = BatchReport::default();
@@ -56,6 +58,11 @@ pub fn extract_batch(
                 l
             }
         };
+        let name = file.path.file_name().map_or_else(
+            || file.display_path.clone(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        on_file(&name);
         let ext = file.extension.clone().unwrap_or_default();
         match trantor_extract::extract_path(&file.path, &ext, &limits, cancel) {
             Ok(x) => {

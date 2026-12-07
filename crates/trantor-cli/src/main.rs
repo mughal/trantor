@@ -222,7 +222,12 @@ fn scan(app: &LocalApp, root: Option<i64>, content: bool) -> TrantorResult<ExitC
 fn extract_all(app: &LocalApp) -> TrantorResult<()> {
     let (mut ok, mut not) = (0u64, 0u64);
     loop {
-        let r = trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false)?;
+        let r = trantor_app::content::extract_batch(
+            app.store(),
+            &CancelToken::new(),
+            &|| false,
+            &|_| {},
+        )?;
         if r.processed() == 0 {
             break;
         }

@@ -68,8 +68,9 @@ fn add_scan_search_and_browse() {
             .expect("search")
             .index_incomplete
     );
-    let batch = trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false)
-        .expect("extract");
+    let batch =
+        trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false, &|_| {})
+            .expect("extract");
     assert_eq!((batch.extracted, batch.not_extracted), (0, 4));
     assert_eq!(app.index_health().expect("health").documents_unreadable, 4);
 

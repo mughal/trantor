@@ -57,6 +57,8 @@ struct Shared {
     current: Mutex<Option<Current>>,
     progress: Mutex<Arc<ScanProgress>>,
     last_error: Mutex<Option<String>>,
+    /// Document being read by the indexer, for the status bar.
+    reading: Mutex<Option<String>>,
     wake_lock: Mutex<()>,
     wake: Condvar,
     owner: String,
@@ -167,6 +169,7 @@ impl LocalApp {
             current: Mutex::new(None),
             progress: Mutex::new(Arc::new(ScanProgress::default())),
             last_error: Mutex::new(None),
+            reading: Mutex::new(None),
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
             owner: format!("trantor-{}", std::process::id()),
@@ -288,13 +291,18 @@ fn worker_loop(shared: &Shared) {
         }
         match shared.store.lease(&shared.owner, LEASE) {
             Ok(Some(job)) => run_job(shared, job),
-            // No scan waiting: extract document text and check files for
-            // duplicates, then embed text for semantic search, a batch at a
-            // time so a new scan request or a pause is picked up quickly.
-            Ok(None) => match run_extraction(shared)
-                .and_then(|n| Ok(n + run_hashing(shared)?))
-                .and_then(|n| if n > 0 { Ok(n) } else { run_embedding(shared) })
-            {
+            // No scan waiting: extract document text first; once that is
+            // done, check files for duplicates and embed text for semantic
+            // search side by side (a long duplicate check must not hold up
+            // search by meaning). A batch at a time, so a new scan request
+            // or a pause is picked up quickly.
+            Ok(None) => match run_extraction(shared).and_then(|n| {
+                if n > 0 {
+                    Ok(n)
+                } else {
+                    Ok(run_hashing(shared)? + run_embedding(shared)?)
+                }
+            }) {
                 Ok(n) if n > 0 => {}
                 Ok(_) => shared.sleep(Duration::from_secs(2)),
                 Err(e) => {
@@ -312,8 +320,16 @@ fn worker_loop(shared: &Shared) {
 
 fn run_extraction(shared: &Shared) -> TrantorResult<u32> {
     let stop = || shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire);
-    let report = crate::content::extract_batch(&shared.store, &CancelToken::new(), &stop)?;
-    Ok(report.processed())
+    let on_file = |name: &str| {
+        if let Ok(mut r) = shared.reading.lock() {
+            *r = Some(name.to_owned());
+        }
+    };
+    let result = crate::content::extract_batch(&shared.store, &CancelToken::new(), &stop, &on_file);
+    if let Ok(mut r) = shared.reading.lock() {
+        *r = None;
+    }
+    Ok(result?.processed())
 }
 
 fn run_hashing(shared: &Shared) -> TrantorResult<u32> {
@@ -656,6 +672,7 @@ impl AppCommands for LocalApp {
             },
             last_error: self.last_error(),
             documents_pending: docs.pending,
+            reading: self.shared.reading.lock().ok().and_then(|r| r.clone()),
             documents_indexed: docs.extracted,
             documents_unreadable: docs.not_extracted,
             duplicates_pending: store.pending_hash_count()?,

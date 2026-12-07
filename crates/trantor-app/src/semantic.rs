@@ -63,6 +63,8 @@ pub struct Engine {
     dl_done: AtomicU64,
     dl_total: AtomicU64,
     dl_cancel: Mutex<Option<CancelToken>>,
+    /// File whose text is being embedded, for the status bar.
+    current_file: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -106,6 +108,7 @@ impl Engine {
             dl_done: AtomicU64::new(0),
             dl_total: AtomicU64::new(0),
             dl_cancel: Mutex::new(None),
+            current_file: Mutex::new(None),
         }
     }
 
@@ -140,6 +143,7 @@ impl Engine {
             download_bytes: model.download_size(),
             embedded: 0,
             pending: 0,
+            current_file: None,
             offer: false,
         };
         if !trantor_storage::vectors_available() {
@@ -165,6 +169,9 @@ impl Engine {
             if let Ok(c) = store.embedding_counts(l.ns) {
                 st.embedded = c.embedded;
                 st.pending = c.pending;
+            }
+            if st.pending > 0 {
+                st.current_file = self.current_file.lock().ok().and_then(|c| c.clone());
             }
             st.state = SemanticState::Ready;
         } else if inner.choice.is_some() {
@@ -278,6 +285,13 @@ impl Engine {
             },
         };
         let todo = store.chunks_to_embed(loaded.ns, BATCH)?;
+        let name = match todo.first() {
+            Some((h, _)) => store.chunk_file_name(h)?,
+            None => None,
+        };
+        if let Ok(mut c) = self.current_file.lock() {
+            *c = name;
+        }
         if todo.is_empty() {
             return Ok(0);
         }
