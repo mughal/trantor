@@ -1003,9 +1003,19 @@ impl<A: AppCommands> DesktopState<A> {
         }
         if self.health.documents_pending > 0 {
             let left = self.health.documents_pending;
+            let done = self.health.reading_done;
             return match &self.health.reading {
-                Some(name) => format!("Reading documents ({left} left): {name}"),
-                None => format!("Reading documents: {left} waiting"),
+                Some(name) if done > 0 => {
+                    // `left` still counts the document being read.
+                    let total = (done - 1 + left).max(done);
+                    format!(
+                        "Reading document {} of {}: {name}",
+                        group_digits(done),
+                        group_digits(total)
+                    )
+                }
+                Some(name) => format!("Reading documents ({} left): {name}", group_digits(left)),
+                None => format!("Reading documents: {} waiting", group_digits(left)),
             };
         }
         if self.health.queued > 0 {
@@ -1054,6 +1064,19 @@ impl<A: AppCommands> DesktopState<A> {
         };
         Some((text, busy))
     }
+}
+
+/// `1583` → `"1,583"`, for counts in the status bar.
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1453,6 +1476,11 @@ mod tests {
         s.health.reading = Some("plan.docx".into());
         s.notice = None;
         assert_eq!(s.status_text(), "Reading documents (3 left): plan.docx");
+        s.health.reading_done = 12;
+        s.health.documents_pending = 1_572;
+        assert_eq!(s.status_text(), "Reading document 12 of 1,583: plan.docx");
+        s.health.documents_pending = 3;
+        s.health.reading_done = 0;
         s.health.documents_pending = 0;
         s.health.reading = None;
         assert_eq!(

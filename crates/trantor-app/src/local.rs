@@ -11,7 +11,7 @@ use crate::dupes::DuplicateCounts;
 use crate::scan::{RootWalker, ScanProgress, ScanReport, default_walker, scan_root};
 use crate::{AppCommands, IndexHealth};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -59,6 +59,9 @@ struct Shared {
     last_error: Mutex<Option<String>>,
     /// Document being read by the indexer, for the status bar.
     reading: Mutex<Option<String>>,
+    /// Documents started since the reading backlog was last empty, so the
+    /// status bar can say "document N of M".
+    reading_done: AtomicU64,
     wake_lock: Mutex<()>,
     wake: Condvar,
     owner: String,
@@ -170,6 +173,7 @@ impl LocalApp {
             progress: Mutex::new(Arc::new(ScanProgress::default())),
             last_error: Mutex::new(None),
             reading: Mutex::new(None),
+            reading_done: AtomicU64::new(0),
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
             owner: format!("trantor-{}", std::process::id()),
@@ -324,10 +328,20 @@ fn run_extraction(shared: &Shared) -> TrantorResult<u32> {
         if let Ok(mut r) = shared.reading.lock() {
             *r = Some(name.to_owned());
         }
+        shared.reading_done.fetch_add(1, Ordering::AcqRel);
     };
     let result = crate::content::extract_batch(&shared.store, &CancelToken::new(), &stop, &on_file);
-    if let Ok(mut r) = shared.reading.lock() {
-        *r = None;
+    let processed = match &result {
+        Ok(r) => r.processed(),
+        Err(_) => 0,
+    };
+    // Keep the name and count between batches so the status bar does not
+    // flicker; clear them once a pass finds nothing left to read.
+    if processed == 0 {
+        if let Ok(mut r) = shared.reading.lock() {
+            *r = None;
+        }
+        shared.reading_done.store(0, Ordering::Release);
     }
     Ok(result?.processed())
 }
@@ -673,6 +687,7 @@ impl AppCommands for LocalApp {
             last_error: self.last_error(),
             documents_pending: docs.pending,
             reading: self.shared.reading.lock().ok().and_then(|r| r.clone()),
+            reading_done: self.shared.reading_done.load(Ordering::Acquire),
             documents_indexed: docs.extracted,
             documents_unreadable: docs.not_extracted,
             duplicates_pending: store.pending_hash_count()?,

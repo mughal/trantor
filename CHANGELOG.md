@@ -6,7 +6,8 @@ below `0.1.0` carry no compatibility promise.
 ## [Unreleased]
 
 ### Changed
-- The status bar names the document being read and the file being indexed
+- The status bar names the document being read, with a count such as
+  "Reading document 12 of 1,583", and names the file being indexed
   for meaning, and says "starts after document reading" or "loading model"
   instead of a plain spinner while the search model gets ready.
 - Search by meaning no longer waits for the duplicate check: once document

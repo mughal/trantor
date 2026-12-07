@@ -64,6 +64,9 @@ pub struct IndexHealth {
     pub documents_unreadable: u64,
     /// Name of the document being read right now, if any.
     pub reading: Option<String>,
+    /// Documents started in the current reading pass, including the one in
+    /// [`Self::reading`]. Zero when nothing is being read.
+    pub reading_done: u64,
     /// Files waiting to be checked for exact duplicates (same-size files
     /// not hashed yet). Not part of [`Self::is_complete`]: search does not
     /// depend on it.
