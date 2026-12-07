@@ -5,6 +5,15 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Fixed
+- Document reading stopped for good on a PDF whose text had a multi-byte
+  character (such as an en dash) where the text splitter starts looking
+  for a break: the splitter panicked, the background reader died and the
+  status bar stayed on "Reading document 1 of N". The splitter now moves
+  that point to a character boundary, and a crash while reading one
+  document is recorded as a failed read for that file instead of
+  stopping all indexing.
+
 ## [0.0.3] — 2026-12-07
 
 ### Changed

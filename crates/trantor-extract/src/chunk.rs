@@ -64,12 +64,16 @@ fn split(text: &str) -> Vec<(usize, usize)> {
         let window_end = floor_boundary(text, start + MAX_CHARS);
         let window = &text[start..window_end];
         let min = TARGET_CHARS / 2;
+        // The search for a break starts near `min`, moved back to a char
+        // boundary: slicing inside a multi-byte character (an en dash, say)
+        // would panic.
+        let from = floor_boundary(window, min);
         let cut = ["\n\n", "\n", ". ", "? ", "! ", "; ", " "]
             .iter()
             .find_map(|sep| {
-                window[min.min(window.len())..]
+                window[from..]
                     .rfind(sep)
-                    .map(|p| min.min(window.len()) + p + sep.len())
+                    .map(|p| from + p + sep.len())
                     // Prefer a break near the target size.
                     .filter(|p| *p >= min)
             })
@@ -143,5 +147,33 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.len() > 3);
         assert!(a.iter().all(|c| c.text.len() <= MAX_CHARS));
+    }
+
+    #[test]
+    fn multibyte_character_at_the_break_search_start_does_not_panic() {
+        // Put a 3-byte en dash across byte TARGET_CHARS / 2 (as in a real PDF
+        // that crashed the reader), and also try every other alignment.
+        for pad in 0..4 {
+            let text = format!(
+                "{}{}{}",
+                "a".repeat(TARGET_CHARS / 2 - 2 + pad),
+                "\u{2013}".repeat(400),
+                " word".repeat(400)
+            );
+            let s = vec![Section {
+                text: text.clone(),
+                ..Section::default()
+            }];
+            let c = chunk_sections(&s, 1);
+            assert!(!c.is_empty());
+            for ch in &c {
+                let (a, b) = (
+                    ch.provenance.byte_start as usize,
+                    ch.provenance.byte_end as usize,
+                );
+                assert_eq!(&text[a..b], ch.text);
+                assert!(ch.text.len() <= MAX_CHARS);
+            }
+        }
     }
 }

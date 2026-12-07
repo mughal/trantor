@@ -11,7 +11,7 @@
 //! dropped and nothing is retried in a loop.
 
 use trantor_domain::ports::RootRepository;
-use trantor_domain::{CancelToken, ErrorKind, RootId, TrantorResult};
+use trantor_domain::{CancelToken, ErrorKind, RootId, TrantorError, TrantorResult};
 use trantor_extract::{Extraction, Limits, SUPPORTED_EXTENSIONS};
 use trantor_storage::{ContentMeta, ExtractOutcome, NewExtraction, Store};
 
@@ -64,7 +64,19 @@ pub fn extract_batch(
         );
         on_file(&name);
         let ext = file.extension.clone().unwrap_or_default();
-        match trantor_extract::extract_path(&file.path, &ext, &limits, cancel) {
+        // A parser bug on one document must not take down the background
+        // reader (it would stop all indexing with no message): record it
+        // as a failed read for that file and go on.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            trantor_extract::extract_path(&file.path, &ext, &limits, cancel)
+        }))
+        .unwrap_or_else(|_| {
+            Err(TrantorError::new(
+                ErrorKind::Internal,
+                "the document reader crashed on this file",
+            ))
+        });
+        match result {
             Ok(x) => {
                 if store.save_extraction(&file, &to_new(x))? {
                     report.extracted += 1;
