@@ -5,6 +5,8 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+## [0.0.3] — 2026-12-07
+
 ### Changed
 - The status bar names the document being read, with a count such as
   "Reading document 12 of 1,583", and names the file being indexed
