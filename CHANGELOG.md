@@ -5,6 +5,8 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+## [0.0.5] — 2026-12-08
+
 ### Changed
 - Search by meaning indexes many times faster, above all on older
   processors: with `onnxruntime.dll` (Microsoft's ONNX Runtime) next to
