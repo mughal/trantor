@@ -5,6 +5,10 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Changed
+- Each GitHub release page now opens with "What's new in this release",
+  taken from this changelog's section for that version.
+
 ## [0.0.4] — 2026-12-07
 
 ### Fixed

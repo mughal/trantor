@@ -114,7 +114,22 @@ jobs:
         run: |
           $sha = (Get-Content dist/trantor.exe.sha256).Split(" ")[0]
           $notes = Get-Content .github/release-notes.md -Raw
-          $notes = $notes.Replace("__SHA256__", $sha).Replace("__REPO__", $env:GITHUB_REPOSITORY)
+          # "What's new" is this version's CHANGELOG section, so each release
+          # page says what it fixed and changed.
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $changes = New-Object System.Collections.Generic.List[string]
+          $inSection = $false
+          foreach ($line in Get-Content CHANGELOG.md) {
+            if ($line -match '^## \[') {
+              if ($inSection) { break }
+              $inSection = $line.StartsWith("## [$version]")
+              continue
+            }
+            if ($inSection) { $changes.Add(($line -replace '^### ', '#### ')) }
+          }
+          $whatsNew = ($changes -join "`n").Trim()
+          if (-not $whatsNew) { $whatsNew = "See CHANGELOG.md." }
+          $notes = $notes.Replace("__SHA256__", $sha).Replace("__REPO__", $env:GITHUB_REPOSITORY).Replace("__CHANGES__", $whatsNew)
           $notes | Out-File -Encoding utf8 notes.md
 
       # A tag publishes. A manual run just leaves the files on the run page, so

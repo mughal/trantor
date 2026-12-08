@@ -8,6 +8,12 @@ SHA-256 of `trantor.exe`:
 __SHA256__
 ```
 
+### What's new in this release
+
+__CHANGES__
+
+### Check the download
+
 Check it before you run it:
 
 ```powershell
