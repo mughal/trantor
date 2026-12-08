@@ -77,6 +77,45 @@ falls back to keyword mode; vectors stay on disk and can be deleted by
 removing `vec_ns_*` tables. Build without the `semantic` feature to remove
 the code entirely.
 
+## Amendment (2026-12-08): ONNX Runtime when available
+
+**Measured problem.** On the owner's Dell Latitude E6430 (Intel Core
+i5-3340M, Ivy Bridge, 2 cores / 4 threads, AVX but no AVX2/FMA), tract
+0.23 embeds one 280-token chunk with BGE small in about 15 s (8.9 s with
+`multithread-mm` on 2 threads). tract's fast x86 matrix kernels need FMA,
+AVX2 or AVX-512 and otherwise fall back to a generic kernel; neither fixed
+shapes nor `target-cpu=native` helped. 28,500 chunks would take days.
+ONNX Runtime 1.32 (AVX kernels) took 0.46 s per chunk on 1 thread and
+0.31 s on 2 (same machine, same chunks).
+
+**Decision.** `trantor-embed` gains an `ort` feature (on by default) using
+the `ort` crate with `load-dynamic`: nothing is downloaded or linked at
+build time. At run time Trantor looks for `onnxruntime.dll` next to the
+executable (or at `TRANTOR_ORT_DLL`); if it loads, models run on ONNX
+Runtime with half the logical processors as intra-op threads, otherwise on
+tract exactly as before. A DLL that fails to load (e.g. no Visual C++
+runtime) is reported and tract is used. Static linking was rejected for
+now: the prebuilt static library needs a newer MSVC toolset than VS2019
+and pulls in DirectML.
+
+**Distribution.** The release workflow downloads Microsoft's signed
+`onnxruntime-win-x64-1.32.0.zip`, pinned by SHA-256, and ships
+`onnxruntime.dll` (about 20 MB, MIT) as its own asset and inside the ZIP,
+with its licence and third-party notices. `trantor.exe` alone still works.
+
+**Privacy.** Microsoft's builds send usage telemetry by default. Trantor
+creates the ONNX Runtime environment with telemetry disabled
+(`DisableTelemetryEvents`). With that setting, a benchmark run on the
+owner's PC opened no TCP or UDP connection (polled every 200 ms). This
+keeps AGENTS.md rule 5; a build of ONNX Runtime without telemetry
+compiled in would remove the dependency on that switch and is the
+preferred future source.
+
+**Runtime-language rule.** AGENTS.md rule 2 asks for a Rust runtime; ONNX
+Runtime is C++. It is an optional accelerator loaded only from a DLL the
+user places next to the program, with the pure-Rust path always available,
+which the owner accepted to make search by meaning usable on older PCs.
+
 ## Verification
 
 - [x] Tiny synthetic ONNX fixture exercises tokenise → ONNX → pool →

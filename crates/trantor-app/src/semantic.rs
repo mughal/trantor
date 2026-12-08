@@ -31,6 +31,13 @@ pub const DISABLED: &str = "semantic.disabled";
 /// Chunks embedded per batch.
 const BATCH: u32 = 16;
 
+/// Whether models run on ONNX Runtime (`onnxruntime.dll` next to the
+/// program) or on tract, and why (`trantor-cli doctor`).
+#[must_use]
+pub fn onnx_runtime_status() -> String {
+    trantor_embed::ort_status()
+}
+
 /// Which model the user picked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -140,6 +147,7 @@ impl Engine {
         let mut st = SemanticStatus {
             state: SemanticState::Off,
             model_name: None,
+            engine: None,
             download_bytes: model.download_size(),
             embedded: 0,
             pending: 0,
@@ -166,6 +174,7 @@ impl Engine {
         }
         if let Some(l) = &inner.loaded {
             st.model_name = Some(l.embedder.config().display_name.clone());
+            st.engine = Some(l.embedder.engine_name().to_owned());
             if let Ok(c) = store.embedding_counts(l.ns) {
                 st.embedded = c.embedded;
                 st.pending = c.pending;

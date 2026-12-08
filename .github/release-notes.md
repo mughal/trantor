@@ -44,6 +44,13 @@ and does so only if you say yes; a model already on disk is used without
 asking. With it, a search for *pump pressure problems* also finds a report
 that only says *the reservoir pump lost pressure*.
 
+**For fast search by meaning, also download `onnxruntime.dll` and put it
+next to `trantor.exe`** (the ZIP already has it there). It is Microsoft's
+ONNX Runtime, which indexes many times faster, above all on older
+processors; Trantor turns its telemetry off. Without it Trantor still works,
+just more slowly. It needs the Microsoft Visual C++ runtime, which most PCs
+already have.
+
 **The AI assistant is optional and off until you set it up.** Point it at
 any OpenAI-compatible service (a local one or a hosted one); settings are
 saved only after a successful connection test, and the key is kept in

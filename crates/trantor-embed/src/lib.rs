@@ -22,7 +22,7 @@ pub mod catalog;
 pub mod download;
 mod onnx;
 
-pub use onnx::OnnxEmbedder;
+pub use onnx::{OnnxEmbedder, ort_status};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

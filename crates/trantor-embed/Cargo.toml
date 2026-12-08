@@ -9,13 +9,17 @@ repository.workspace = true
 license.workspace = true
 
 [features]
-default = ["download"]
+default = ["download", "ort"]
 # One-click download of the built-in model (explicit user action only).
 download = ["dep:ureq", "dep:sha1"]
+# Run models on ONNX Runtime when onnxruntime.dll sits next to the program
+# (much faster on processors without FMA/AVX2); tract otherwise.
+ort = ["dep:ort"]
 
 [dependencies]
 trantor-domain.workspace = true
 tract-onnx.workspace = true
+ort = { workspace = true, optional = true }
 tokenizers.workspace = true
 serde.workspace = true
 serde_json.workspace = true

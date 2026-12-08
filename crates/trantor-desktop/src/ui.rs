@@ -1758,6 +1758,11 @@ impl TrantorApp {
                     ui.label(m);
                     ui.end_row();
                 }
+                if let Some(e) = &st.engine {
+                    ui.label(RichText::new("Runs on").weak());
+                    ui.label(e);
+                    ui.end_row();
+                }
                 if st.state == SemanticState::Ready {
                     ui.label(RichText::new("Text passages").weak());
                     ui.label(if st.pending > 0 {

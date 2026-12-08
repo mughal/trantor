@@ -4,6 +4,11 @@ Copyright 2026 Yasir (github.com/mughal) and the Trantor contributors
 This product is licensed under the Apache License, Version 2.0.
 See the LICENSE file for the full terms.
 
+The release ZIP also contains onnxruntime.dll, Microsoft's ONNX Runtime,
+distributed unmodified under the MIT License (ONNXRUNTIME-LICENSE.txt and
+ONNXRUNTIME-ThirdPartyNotices.txt). It is optional: without it Trantor runs
+its models on tract.
+
 Origin of the idea
 ------------------
 Trantor began with an idea from Yasir (github.com/mughal). He wanted one

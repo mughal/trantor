@@ -112,6 +112,8 @@ pub struct SemanticStatus {
     pub state: SemanticState,
     /// Display name of the loaded model.
     pub model_name: Option<String>,
+    /// What runs the loaded model: "ONNX Runtime" or "tract".
+    pub engine: Option<String>,
     /// Size of the built-in model download, in bytes.
     pub download_bytes: u64,
     /// Chunks of text with a vector.

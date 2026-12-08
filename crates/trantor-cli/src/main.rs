@@ -101,6 +101,10 @@ fn main() -> ExitCode {
     if let Command::Doctor { check_database } = cli.command {
         let report = doctor::run(check_database);
         print!("{}", report.render());
+        println!(
+            "onnx runtime: {}",
+            trantor_app::semantic::onnx_runtime_status()
+        );
         return if report.healthy() {
             ExitCode::SUCCESS
         } else {
@@ -295,8 +299,9 @@ fn model(app: &LocalApp, command: ModelCommand) -> TrantorResult<ExitCode> {
         }
         SemanticState::Loading => "loading".to_owned(),
         SemanticState::Ready => format!(
-            "ready: {} ({} chunks embedded, {} waiting)",
+            "ready: {} on {} ({} chunks embedded, {} waiting)",
             s.model_name.as_deref().unwrap_or("model"),
+            s.engine.as_deref().unwrap_or("tract"),
             s.embedded,
             s.pending
         ),

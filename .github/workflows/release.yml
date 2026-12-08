@@ -10,7 +10,10 @@
 # Assets (SPEC "Release workflow"):
 #   trantor.exe                    the desktop app, the file the website links to
 #   trantor.exe.sha256             its checksum, one line
-#   trantor-windows-x64.zip        portable ZIP: trantor.exe + trantor-cli.exe + README, LICENSE, NOTICE
+#   onnxruntime.dll                Microsoft's ONNX Runtime (pinned, hash-checked); put it next to
+#                                  trantor.exe for fast search by meaning (optional)
+#   trantor-windows-x64.zip        portable ZIP: trantor.exe + trantor-cli.exe + onnxruntime.dll
+#                                  (+ its licence) + README, LICENSE, NOTICE
 #   checksums.txt                  SHA-256 of every file above
 #
 # The embedding model is never bundled: the app downloads it only when the user
@@ -69,14 +72,39 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p trantor-desktop -p trantor-cli
 
+      # Search by meaning runs on ONNX Runtime when onnxruntime.dll sits next
+      # to trantor.exe (about 30x faster than tract on processors without
+      # FMA/AVX2), and on tract without it (ADR-0004). Microsoft's signed
+      # build, pinned by version and SHA-256; Trantor turns its telemetry off.
+      - name: Fetch ONNX Runtime
+        shell: pwsh
+        env:
+          ORT_VERSION: "1.32.0"
+          ORT_SHA256: "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127"
+        run: |
+          $zip = "$env:RUNNER_TEMP\ort.zip"
+          Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v$env:ORT_VERSION/onnxruntime-win-x64-$env:ORT_VERSION.zip" -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:ORT_SHA256) { Write-Error "ONNX Runtime zip hash $hash does not match"; exit 1 }
+          Expand-Archive $zip "$env:RUNNER_TEMP\ort" -Force
+          $dir = "$env:RUNNER_TEMP\ort\onnxruntime-win-x64-$env:ORT_VERSION"
+          New-Item -ItemType Directory -Force ort | Out-Null
+          Copy-Item "$dir\lib\onnxruntime.dll" ort/
+          Copy-Item "$dir\LICENSE" ort/ONNXRUNTIME-LICENSE.txt
+          Copy-Item "$dir\ThirdPartyNotices.txt" ort/ONNXRUNTIME-ThirdPartyNotices.txt
+          Copy-Item ort/onnxruntime.dll target/release/
+
       - name: Smoke test CLI
         shell: pwsh
         env:
           TRANTOR_DATA_DIR: ${{ runner.temp }}\trantor-data
         run: |
           ./target/release/trantor-cli.exe --version
-          ./target/release/trantor-cli.exe doctor --check-database
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = ./target/release/trantor-cli.exe doctor --check-database
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { exit $code }
+          if (-not ($out -match '^onnx runtime: in use')) { Write-Error "onnxruntime.dll did not load"; exit 1 }
 
       # The checksum is what someone compares against before running it:
       #   Get-FileHash .\trantor.exe
@@ -84,12 +112,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist, pkg | Out-Null
-          Copy-Item target/release/trantor.exe dist/
-          Copy-Item target/release/trantor.exe, target/release/trantor-cli.exe, README.md, LICENSE, NOTICE pkg/
+          Copy-Item target/release/trantor.exe, ort/onnxruntime.dll dist/
+          Copy-Item target/release/trantor.exe, target/release/trantor-cli.exe, ort/*, README.md, LICENSE, NOTICE pkg/
           Compress-Archive -Path pkg/* -DestinationPath dist/trantor-windows-x64.zip
           $exeHash = (Get-FileHash dist/trantor.exe -Algorithm SHA256).Hash.ToLower()
           "$exeHash  trantor.exe" | Out-File -Encoding ascii dist/trantor.exe.sha256
-          $lines = foreach ($f in "trantor.exe", "trantor-windows-x64.zip") {
+          $lines = foreach ($f in "trantor.exe", "onnxruntime.dll", "trantor-windows-x64.zip") {
             "$((Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower())  $f"
           }
           $lines | Out-File -Encoding ascii dist/checksums.txt
@@ -140,7 +168,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME --title "Trantor $env:GITHUB_REF_NAME" --notes-file notes.md --generate-notes dist/trantor.exe dist/trantor.exe.sha256 dist/trantor-windows-x64.zip dist/checksums.txt
+          gh release create $env:GITHUB_REF_NAME --title "Trantor $env:GITHUB_REF_NAME" --notes-file notes.md --generate-notes dist/trantor.exe dist/trantor.exe.sha256 dist/onnxruntime.dll dist/trantor-windows-x64.zip dist/checksums.txt
 
       - name: Keep the build on the run page
         if: github.event_name == 'workflow_dispatch'

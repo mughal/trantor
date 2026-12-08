@@ -6,6 +6,16 @@ below `0.1.0` carry no compatibility promise.
 ## [Unreleased]
 
 ### Changed
+- Search by meaning indexes many times faster, above all on older
+  processors: with `onnxruntime.dll` (Microsoft's ONNX Runtime) next to
+  `trantor.exe`, the model runs on ONNX Runtime on half the processor's
+  threads. On a 2012 Intel Core i5-3340M a 280-token passage now takes
+  about 0.3 s instead of 15 s (about 50x faster), so a collection of
+  28,500 passages is indexed in hours rather than days. Without the DLL
+  Trantor uses tract as before. ONNX Runtime's telemetry is turned off.
+  Settings and `trantor-cli model status` say which one runs the model;
+  `trantor-cli doctor` says whether the DLL loaded. The release and the
+  ZIP now include `onnxruntime.dll` (ADR-0004).
 - Each GitHub release page now opens with "What's new in this release",
   taken from this changelog's section for that version.
 
