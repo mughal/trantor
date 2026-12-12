@@ -5,6 +5,8 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+## [0.0.6] — 2026-12-12
+
 ### Added
 - Search is now its own panel that works like a chat. Type in the box at
   the bottom (Enter searches, Shift+Enter adds a line; Ctrl+Enter asks the
