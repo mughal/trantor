@@ -27,9 +27,21 @@ time = { workspace = true, features = ["local-offset"] }
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
+# Window border color and dark title bar (DWM), on the native window.
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Workspace lints, except unsafe_code is `deny` (not `forbid`) so the single
+# DWM call that colors the Windows window border can be allowed (ui.rs,
+# `style_native_frame`).
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

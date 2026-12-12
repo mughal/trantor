@@ -4757,11 +4757,13 @@ dependencies = [
  "eframe",
  "egui_extras",
  "image",
+ "raw-window-handle",
  "rfd",
  "tempfile",
  "time",
  "trantor-app",
  "trantor-domain",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

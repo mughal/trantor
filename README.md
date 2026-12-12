@@ -122,7 +122,10 @@ Download, files whose name says nothing useful (no extension, or one Trantor
 does not group) are identified from their content, offline.
 
 The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
-(override with `TRANTOR_DATA_DIR`). The core builds without optional
+(override with `TRANTOR_DATA_DIR`). Models, settings and the index all live in
+that data folder, so a new version picks them up as they are and upgrades the
+index in place; Settings > Indexing has "Reindex everything", and each model
+can be downloaded again from its tab. The core builds without optional
 capabilities via `cargo build -p trantor-app --no-default-features`.
 
 ### Crates

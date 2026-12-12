@@ -492,6 +492,34 @@ impl<A: AppCommands> DesktopState<A> {
         self.filetypes = self.app.file_type_status();
     }
 
+    /// Delete and download the file-type model again.
+    pub fn redownload_type_model(&mut self) {
+        self.error = None;
+        self.report(self.app.redownload_file_type_model());
+        self.filetypes = self.app.file_type_status();
+    }
+
+    /// Delete and download the built-in search model again.
+    pub fn redownload_model(&mut self) {
+        self.error = None;
+        self.model_ready_note = false;
+        if self.report(self.app.redownload_semantic_model()).is_some() {
+            self.awaiting_model = true;
+        }
+        self.load_semantic();
+    }
+
+    /// Read everything again; the current index stays usable meanwhile.
+    pub fn reindex_all(&mut self) {
+        if let Some(n) = self.report(self.app.reindex_all()) {
+            self.set_notice(format!(
+                "Reindexing {n} folder{}; search keeps working meanwhile",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        self.refresh();
+    }
+
     pub fn cancel_type_download(&mut self) {
         self.app.cancel_file_type_download();
         self.filetypes = self.app.file_type_status();
@@ -1810,6 +1838,20 @@ mod tests {
             s.settings_tab,
             SettingsTab::FileTypes,
             "reopens where it was"
+        );
+    }
+
+    #[test]
+    fn reindex_everything_says_how_many_folders() {
+        let mut s = DesktopState::with_suggestions(MockApp::with_sample_data(), Vec::new());
+        let folders = s.app.roots().expect("roots").len();
+        assert!(folders > 0);
+        s.reindex_all();
+        assert!(s.error.is_none());
+        let (text, _) = s.notice.clone().expect("notice");
+        assert!(
+            text.starts_with(&format!("Reindexing {folders} folder")),
+            "{text}"
         );
     }
 

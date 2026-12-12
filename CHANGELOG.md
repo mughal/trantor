@@ -48,9 +48,17 @@ below `0.1.0` carry no compatibility promise.
   window dims behind it, and Esc, a click outside or Close shuts it. Menu
   items and status-bar badges open the matching tab. A new Indexing tab
   shows status, folders and files with Indexed folders, Rescan and Pause.
-- A clearer look: visible borders between panels, around dialogs and
-  around the window, a lighter content area than the side panels, rounder
-  controls and a bit more spacing.
+- A clearly drawn application window: on Windows 11 the window gets a
+  coloured system border and a dark title bar, and on every system a thin
+  outline is drawn around the window's edge. Dialogs have visible borders
+  and rounder corners; the main screen keeps its usual colours. The desktop
+  crate allows `unsafe` only for that one Windows call
+  (`DwmSetWindowAttribute`), as storage does for sqlite-vec.
+- A new version reuses everything already on the computer: the index,
+  settings, the search model and the file-type model. Index format changes
+  are applied in place. Settings now offers "Reindex everything" (Indexing
+  tab; the current index stays searchable meanwhile) and "Download again"
+  for the search model and the Magika file-type model.
 - A pause of indexing is remembered: Trantor opens paused, says so in a
   banner and the status bar, and offers Resume. Search, including search by
   meaning, keeps working on what is already indexed while paused.

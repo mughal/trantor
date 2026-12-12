@@ -275,6 +275,34 @@ pub trait AppCommands: Send + Sync {
 
     fn cancel_file_type_download(&self) {}
 
+    /// Delete the downloaded file-type model and download it again (the
+    /// user pressed "Download again").
+    fn redownload_file_type_model(&self) -> TrantorResult<()> {
+        self.download_file_type_model()
+    }
+
+    /// Delete the built-in search model and download it again.
+    fn redownload_semantic_model(&self) -> TrantorResult<()> {
+        self.download_semantic_model()
+    }
+
+    /// Folder holding the index, settings and downloaded models, reused by
+    /// every new version of Trantor.
+    fn data_location(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Read every folder, document and file type again, keeping today's
+    /// index usable meanwhile (nothing is deleted first). Returns how many
+    /// folders were queued.
+    fn reindex_all(&self) -> TrantorResult<usize> {
+        let roots = self.roots()?;
+        for r in &roots {
+            self.request_rescan(r.id)?;
+        }
+        Ok(roots.len())
+    }
+
     /// What a file's content showed it to be, when that differs from its
     /// extension ("a Windows program"), and whether the model said so.
     fn detected_type(

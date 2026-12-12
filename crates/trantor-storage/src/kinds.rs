@@ -149,6 +149,20 @@ impl Store {
         })
     }
 
+    /// Check every file's type again (Reindex). Results stay in use until
+    /// each file is checked again. Returns how many files were reset.
+    pub fn reset_kind_checks(&self) -> TrantorResult<u64> {
+        self.write(|tx| {
+            let n = tx
+                .execute(
+                    "UPDATE files SET kind_checked = 0 WHERE kind_checked <> 0",
+                    [],
+                )
+                .map_err(to_err)?;
+            Ok(n as u64)
+        })
+    }
+
     /// The type a file's content revealed, if it differs from its
     /// extension.
     pub fn file_kind(&self, id: FileId) -> TrantorResult<Option<(String, KindSource)>> {

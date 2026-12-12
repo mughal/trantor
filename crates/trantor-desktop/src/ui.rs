@@ -51,6 +51,7 @@ pub fn run(app: Result<LocalApp, String>, offset: time::UtcOffset) -> eframe::Re
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             apply_style(&cc.egui_ctx);
+            style_native_frame(cc);
             Ok(match app {
                 Ok(app) => Box::new(TrantorApp::new(app, offset)) as Box<dyn eframe::App>,
                 Err(e) => Box::new(StartupError(e)),
@@ -85,10 +86,6 @@ pub fn category_color(c: FileCategory) -> Color32 {
     }
 }
 
-/// Background of the main content area: a step lighter than the side
-/// panels, so the layout reads at a glance.
-const CONTENT_FILL: Color32 = Color32::from_rgb(0x21, 0x24, 0x29);
-
 /// A framed group inside Settings.
 fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
@@ -102,16 +99,11 @@ fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-/// Trantor's look: a dark theme with visible borders between panels and
-/// around windows, rounder controls and a little more room.
+/// Trantor's look: egui's standard dark theme for the main screen, with
+/// dialogs and menus given a visible outline, rounder corners and a shadow.
 pub fn apply_style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
-    let border = Color32::from_rgb(0x3A, 0x3F, 0x47);
-    v.panel_fill = Color32::from_rgb(0x1B, 0x1D, 0x21);
-    v.window_fill = Color32::from_rgb(0x23, 0x26, 0x2B);
-    v.extreme_bg_color = Color32::from_rgb(0x14, 0x16, 0x19);
-    v.faint_bg_color = Color32::from_rgb(0x26, 0x29, 0x2F);
-    v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x4B, 0x52, 0x5C));
+    v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x5B, 0x63, 0x6E));
     v.window_corner_radius = CornerRadius::same(10);
     v.window_shadow = egui::Shadow {
         offset: [0, 8],
@@ -119,38 +111,56 @@ pub fn apply_style(ctx: &egui::Context) {
         spread: 0,
         color: Color32::from_black_alpha(150),
     };
-    v.popup_shadow = egui::Shadow {
-        offset: [0, 4],
-        blur: 14,
-        spread: 0,
-        color: Color32::from_black_alpha(120),
-    };
     v.menu_corner_radius = CornerRadius::same(8);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
-    v.widgets.noninteractive.bg_fill = v.panel_fill;
-    for w in [
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.corner_radius = CornerRadius::same(6);
-    }
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2B, 0x2F, 0x36);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x34, 0x39, 0x41);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x5B, 0x63, 0x6E));
-    v.selection.bg_fill = Color32::from_rgb(0x25, 0x63, 0xEB);
-    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0xBF, 0xD5, 0xFF));
-    v.hyperlink_color = Color32::from_rgb(0x60, 0xA5, 0xFA);
     ctx.set_visuals(v);
-    ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        s.spacing.button_padding = Vec2::new(10.0, 4.0);
-        s.spacing.window_margin = egui::Margin::same(14);
-        s.spacing.menu_margin = egui::Margin::same(6);
-    });
 }
+
+/// Color of the application window's outer border.
+const WINDOW_EDGE: Color32 = Color32::from_rgb(0x6B, 0x75, 0x84);
+
+/// On Windows 11, color the window's system border and use a dark title
+/// bar to match the app (Windows 10 ignores the border color). Elsewhere
+/// the window manager draws the frame.
+#[cfg(windows)]
+fn style_native_frame(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = h.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    // COLORREF is 0x00BBGGRR.
+    let border: u32 = u32::from(WINDOW_EDGE.r())
+        | (u32::from(WINDOW_EDGE.g()) << 8)
+        | (u32::from(WINDOW_EDGE.b()) << 16);
+    let dark: i32 = 1;
+    #[allow(unsafe_code)]
+    // SAFETY: `hwnd` is this app's live top-level window; each call passes
+    // a pointer to a value of the size the attribute expects. Failures
+    // (older Windows) are harmless and ignored.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const border).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn style_native_frame(_cc: &eframe::CreationContext<'_>) {}
 
 /// A small colored rounded square with the category's initial (the bundled
 /// fonts have no reliable file-type emoji).
@@ -2806,6 +2816,37 @@ impl TrantorApp {
                 self.state.toggle_pause();
             }
         });
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Updates and starting over")
+                .size(15.0)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        let place = self
+            .state
+            .app()
+            .data_location()
+            .map_or_else(String::new, |p| format!(" ({})", p.display()));
+        ui.label(
+            RichText::new(format!(
+                "The index, your settings and downloaded models are kept in Trantor's data \
+                 folder{place}. Every new version uses them as they are, upgrading the index \
+                 in place when needed, so nothing is indexed or downloaded again."
+            ))
+            .weak(),
+        );
+        ui.add_space(6.0);
+        if ui
+            .button("Reindex everything")
+            .on_hover_text(
+                "Read every folder, document and file type again. Search keeps working on \
+                 the current index while this runs.",
+            )
+            .clicked()
+        {
+            self.state.reindex_all();
+        }
     }
 
     fn file_type_settings(&mut self, ui: &mut egui::Ui) {
@@ -2894,6 +2935,14 @@ impl TrantorApp {
                     )
                     .color(Color32::from_rgb(0x16, 0xA3, 0x4A)),
                 );
+                ui.add_space(4.0);
+                if ui
+                    .button(format!("Download again ({size})"))
+                    .on_hover_text("Delete the model on this computer and download a fresh copy")
+                    .clicked()
+                {
+                    self.state.redownload_type_model();
+                }
             }
             MagikaState::Failed(e) => {
                 ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
@@ -2969,9 +3018,28 @@ impl TrantorApp {
                 self.state.download_model();
             }
         }
-        if st.state == SemanticState::Ready && ui.button("Turn off search by meaning").clicked() {
-            self.state.disable_semantic();
-        }
+        ui.horizontal(|ui| {
+            if st.state == SemanticState::Ready && ui.button("Turn off search by meaning").clicked()
+            {
+                self.state.disable_semantic();
+            }
+            let idle = matches!(
+                st.state,
+                SemanticState::Ready | SemanticState::Off | SemanticState::Failed(_)
+            );
+            if idle
+                && st.installed
+                && ui
+                    .button("Download the model again")
+                    .on_hover_text(
+                        "Delete the built-in model on this computer and download a fresh copy \
+                         (about 134 MB). Search by meaning returns when it is done.",
+                    )
+                    .clicked()
+            {
+                self.state.redownload_model();
+            }
+        });
         ui.add_space(10.0);
         ui.separator();
         ui.label(RichText::new(semantic_copy::OWN_MODEL).weak());
@@ -3377,8 +3445,7 @@ impl eframe::App for TrantorApp {
                     egui::ScrollArea::vertical().show(ui, |ui| self.preview(ui, &item));
                 });
         }
-        let central = egui::Frame::central_panel(&ctx.global_style()).fill(CONTENT_FILL);
-        egui::CentralPanel::default().frame(central).show(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             if let Some(err) = self.state.error.clone() {
                 ui.horizontal(|ui| {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Problem: {err}"));
@@ -3410,9 +3477,9 @@ impl eframe::App for TrantorApp {
         self.about_window(&ctx);
         self.offer_window(&ctx);
         self.settings_window(&ctx);
-        // A thin outline around the whole window, so its edge stays clear
+        // An outline around the whole window, so its edge stays clear
         // against a dark desktop or another dark window.
-        let edge = ctx.content_rect().shrink(0.5);
+        let edge = ctx.content_rect();
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::unique("trantor_window_edge"),
@@ -3420,7 +3487,7 @@ impl eframe::App for TrantorApp {
         .rect_stroke(
             edge,
             CornerRadius::ZERO,
-            Stroke::new(1.0, Color32::from_rgb(0x4B, 0x52, 0x5C)),
+            Stroke::new(2.0, WINDOW_EDGE),
             egui::StrokeKind::Inside,
         );
         self.remove_dialog(&ctx);

@@ -112,3 +112,30 @@ fn detected_kinds_drive_type_filters_until_the_file_changes() {
     assert_eq!(store.file_kind(setup.id).expect("kind"), None);
     assert_eq!(store.pending_kind_checks(1, 100).expect("pending").len(), 4);
 }
+
+#[test]
+fn reset_kind_checks_queues_every_file_again() {
+    let store = Store::open_in_memory().expect("store");
+    let root = add_root(&store, "reset");
+    rescan(&store, &root, &["a.txt", "b.bin"], 500);
+    let pending = store.pending_kind_checks(1, 100).expect("pending");
+    let results: Vec<_> = pending
+        .into_iter()
+        .map(|c| {
+            let found = (c.path.file_name().and_then(|n| n.to_str()) == Some("b.bin"))
+                .then(|| ("exe".to_owned(), KindSource::Signature));
+            (c, found)
+        })
+        .collect();
+    store.set_kinds(&results, 1).expect("store");
+    assert!(
+        store
+            .pending_kind_checks(1, 100)
+            .expect("pending")
+            .is_empty()
+    );
+
+    assert_eq!(store.reset_kind_checks().expect("reset"), 2);
+    assert_eq!(store.pending_kind_checks(1, 100).expect("pending").len(), 2);
+    assert_eq!(store.reset_kind_checks().expect("again"), 0);
+}

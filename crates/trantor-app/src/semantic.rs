@@ -278,6 +278,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Delete the built-in model and download it again (the user pressed
+    /// "Download again"). Search by meaning pauses until it is back.
+    pub fn redownload(self: &Arc<Self>) -> TrantorResult<()> {
+        if self.downloading.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let model = catalog::default_model();
+        if let Ok(mut i) = self.inner() {
+            i.loaded = None;
+        }
+        let dir = trantor_embed::download::model_dir(&self.models_dir, model);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        self.start_download()
+    }
+
     pub fn cancel_download(&self) {
         if let Ok(c) = self.dl_cancel.lock()
             && let Some(c) = c.as_ref()

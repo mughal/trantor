@@ -736,6 +736,39 @@ impl AppCommands for LocalApp {
         self.shared.filetypes.cancel_download();
     }
 
+    #[cfg(feature = "semantic")]
+    fn redownload_file_type_model(&self) -> TrantorResult<()> {
+        self.shared.filetypes.redownload()?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic")]
+    fn redownload_semantic_model(&self) -> TrantorResult<()> {
+        self.shared.semantic.redownload()?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    fn data_location(&self) -> Option<std::path::PathBuf> {
+        self.shared
+            .store
+            .path()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    }
+
+    fn reindex_all(&self) -> TrantorResult<usize> {
+        let store = &self.shared.store;
+        store.requeue_extraction(trantor_extract::SUPPORTED_EXTENSIONS)?;
+        store.reset_kind_checks()?;
+        let roots = store.roots()?;
+        for r in &roots {
+            self.request_rescan(r.id)?;
+        }
+        self.shared.notify();
+        Ok(roots.len())
+    }
+
     fn detected_type(&self, file: trantor_domain::FileId) -> TrantorResult<Option<(String, bool)>> {
         Ok(self.shared.store.file_kind(file)?.map(|(k, src)| {
             (
