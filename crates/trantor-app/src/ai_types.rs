@@ -133,6 +133,13 @@ pub struct FileSummary {
     pub current: bool,
 }
 
+fn is_local_host(h: &str) -> bool {
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// User-facing wording about the AI service, one place for desktop and
 /// CLI. The privacy lines are deliberately blunt: whoever runs the service
 /// can read what is sent.
@@ -151,6 +158,51 @@ by name, by words and by meaning never uses it and stays on this computer.";
 \"reply OK\" message and none of your files.";
     pub const SAVE_BUTTON: &str = "Save and start summarising";
     pub const KEY_HINT: &str = "Leave empty for a local server that needs no key.";
+
+    /// Friendly name of the AI service, from its address: "OpenAI",
+    /// "Azure OpenAI", "Ollama", "LM Studio", or the host name.
+    #[must_use]
+    pub fn provider_name(base_url: &str, host: &str) -> String {
+        let url = base_url.trim().to_ascii_lowercase();
+        let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
+        let host_port = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let port = host_port
+            .rsplit_once(':')
+            .filter(|(h, _)| !h.ends_with(']') || h.starts_with('['))
+            .and_then(|(_, p)| p.parse::<u16>().ok());
+        let h = host.trim().to_ascii_lowercase();
+        let named = |suffix: &str| h == suffix || h.ends_with(&format!(".{suffix}"));
+        let local = super::is_local_host(&h);
+        if named("openai.azure.com") || named("cognitiveservices.azure.com") {
+            "Azure OpenAI".into()
+        } else if named("openai.com") {
+            "OpenAI".into()
+        } else if named("openrouter.ai") {
+            "OpenRouter".into()
+        } else if named("groq.com") {
+            "Groq".into()
+        } else if named("mistral.ai") {
+            "Mistral".into()
+        } else if named("deepseek.com") {
+            "DeepSeek".into()
+        } else if named("together.xyz") || named("together.ai") {
+            "Together AI".into()
+        } else if named("anthropic.com") {
+            "Anthropic".into()
+        } else if named("googleapis.com") {
+            "Google".into()
+        } else if port == Some(11434) || h.contains("ollama") {
+            "Ollama".into()
+        } else if local && port == Some(1234) {
+            "LM Studio".into()
+        } else if local {
+            "this computer".into()
+        } else if h.is_empty() {
+            "AI service".into()
+        } else {
+            h
+        }
+    }
 
     /// Shown next to a summary.
     #[must_use]
@@ -181,5 +233,32 @@ by name, by words and by meaning never uses it and stays on this computer.";
             "Finds the best passages in your files on this computer, then sends only those \
              passages and your question to {host} for an answer. {host} can read what is sent."
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ai_copy::provider_name;
+
+    #[test]
+    fn provider_names_come_from_the_address() {
+        let n = |url: &str, host: &str| provider_name(url, host);
+        assert_eq!(n("https://api.openai.com/v1", "api.openai.com"), "OpenAI");
+        assert_eq!(
+            n(
+                "https://acme.openai.azure.com/openai",
+                "acme.openai.azure.com"
+            ),
+            "Azure OpenAI"
+        );
+        assert_eq!(n("http://localhost:11434/v1", "localhost"), "Ollama");
+        assert_eq!(n("http://127.0.0.1:1234/v1", "127.0.0.1"), "LM Studio");
+        assert_eq!(n("http://localhost:8000/v1", "localhost"), "this computer");
+        assert_eq!(n("http://gpu-box:8000/v1", "gpu-box"), "gpu-box");
+        assert_eq!(
+            n("https://openrouter.ai/api/v1", "openrouter.ai"),
+            "OpenRouter"
+        );
+        assert_eq!(n("", ""), "AI service");
     }
 }

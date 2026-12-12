@@ -7,12 +7,36 @@ use std::time::{Duration, Instant};
 use trantor_app::{
     AiAnswerState, AiConfig, AiStatus, AiTest, AppCommands, BrowseOrder, BrowseRequest,
     CategoryCounts, DuplicateCounts, FileCategory, FileSummary, IndexHealth, MatchCount,
-    SearchOverview, SearchSection, SemanticState, SemanticStatus, semantic_copy, suggested_folders,
+    SearchOverview, SearchSection, SemanticState, SemanticStatus, ai_copy, semantic_copy,
+    suggested_folders,
 };
 use trantor_domain::{
     FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
     Timestamp,
 };
+
+/// "1,234,567".
+#[must_use]
+pub fn with_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The AI part of the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiBadge {
+    /// "AI: OpenAI · gpt-4o-mini · 1,234 summaries" or "AI: not set up".
+    pub text: String,
+    pub tooltip: String,
+    pub configured: bool,
+}
 
 /// "12 of 134 MB" (or "12 MB" while the size is unknown).
 #[must_use]
@@ -639,24 +663,74 @@ impl<A: AppCommands> DesktopState<A> {
 
     /// Footer text about AI summaries, when the service is configured.
     #[must_use]
+    /// The AI part of the status bar: which service and model, and how
+    /// many summaries exist. `None` when AI is not in this build.
+    pub fn ai_badge(&self) -> Option<AiBadge> {
+        let a = &self.ai;
+        if !a.available {
+            return None;
+        }
+        if !a.configured {
+            return Some(AiBadge {
+                text: "AI: not set up".into(),
+                tooltip: "No AI service is connected, so there are no summaries and no Ask AI. \
+                          Click to set one up in Settings."
+                    .into(),
+                configured: false,
+            });
+        }
+        let provider = ai_copy::provider_name(&a.base_url, &a.host);
+        let model = if a.model.trim().is_empty() {
+            "default model"
+        } else {
+            a.model.trim()
+        };
+        let mut tooltip = format!(
+            "{provider}, model {model}\n{} ({} {}).\n{} summar{} written, {} to go",
+            a.base_url,
+            a.host,
+            a.where_label,
+            with_thousands(a.done),
+            if a.done == 1 { "y" } else { "ies" },
+            with_thousands(a.pending),
+        );
+        if a.failed > 0 {
+            tooltip.push_str(&format!(
+                ", {} could not be written",
+                with_thousands(a.failed)
+            ));
+        }
+        tooltip.push_str(".\nClick to open AI settings.");
+        Some(AiBadge {
+            text: format!(
+                "AI: {provider} \u{b7} {model} \u{b7} {} summar{}",
+                with_thousands(a.done),
+                if a.done == 1 { "y" } else { "ies" }
+            ),
+            tooltip,
+            configured: true,
+        })
+    }
+
+    /// What the summary worker is doing, next to [`Self::ai_badge`].
     pub fn ai_status_text(&self) -> Option<String> {
         let a = &self.ai;
         if !a.configured {
             return None;
         }
-        let progress = format!("{} done, {} to go", a.done, a.pending);
+        let to_go = format!("{} to go", with_thousands(a.pending));
         Some(if a.paused {
-            format!("AI summaries paused ({progress})")
+            format!("Summaries paused ({to_go})")
         } else if self.app.is_paused() {
-            format!("AI summaries wait while indexing is paused ({progress})")
+            format!("Summaries wait while indexing is paused ({to_go})")
         } else if let Some(p) = &a.problem {
-            format!("AI summaries waiting: {p}")
+            format!("Summaries waiting: {p}")
         } else if let Some(f) = &a.working_on {
-            format!("AI summarising {f} ({progress})")
+            format!("Summarising {f} ({to_go})")
         } else if a.pending > 0 {
-            format!("AI summaries: {progress}")
+            format!("Summaries: {to_go}")
         } else {
-            format!("AI summaries up to date ({} done)", a.done)
+            "Summaries up to date".to_owned()
         })
     }
 
@@ -1641,6 +1715,8 @@ mod tests {
             let mut s = self.status.lock().expect("lock");
             s.configured = true;
             s.base_url = c.base_url.clone();
+            s.model = c.model.clone();
+            s.done = 1_234;
             s.host = "api.example.com".into();
             s.pending = 5;
             s.test = AiTest::Idle;
@@ -1664,6 +1740,9 @@ mod tests {
         let mut s = DesktopState::with_suggestions(app, Vec::new());
         assert!(s.ai_form_open());
         assert_eq!(s.ai_status_text(), None);
+        let badge = s.ai_badge().expect("badge when AI is in the build");
+        assert_eq!(badge.text, "AI: not set up");
+        assert!(!badge.configured);
         s.ai_input.base_url = "https://api.example.com/v1".into();
         s.ai_input.model = "m".into();
         assert!(!s.can_save_ai());
@@ -1680,9 +1759,12 @@ mod tests {
         s.save_ai();
         assert!(s.ai.configured && !s.ai_form_open());
         assert!(s.ai_input.api_key.is_empty(), "key not kept in the form");
+        assert_eq!(s.ai_status_text().as_deref(), Some("Summaries: 5 to go"));
+        let badge = s.ai_badge().expect("badge");
+        assert!(badge.configured);
         assert_eq!(
-            s.ai_status_text().as_deref(),
-            Some("AI summaries: 0 done, 5 to go")
+            badge.text,
+            "AI: api.example.com \u{b7} m \u{b7} 1,234 summaries"
         );
         s.toggle_ai_pause();
         assert!(s.ai_status_text().is_some_and(|t| t.contains("paused")));

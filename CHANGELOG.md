@@ -22,6 +22,11 @@ below `0.1.0` carry no compatibility promise.
   a send button. Right-clicking a file offers Open (with the
   app for its type), Open with… (Windows), Show in Explorer, Open
   containing folder and Copy path.
+- The status bar shows the AI service at a glance: "AI: Ollama · llama3.2 ·
+  1,234 summaries" (provider named from the address: OpenAI, Azure OpenAI,
+  Ollama, LM Studio and others, else the host), or "AI: not set up".
+  Hover for the address, where it runs and summaries to go or failed;
+  click to open AI settings.
 - `AppCommands::search_overview` and `search_section`, backed by
   `Store::count_by_extension` and `Store::find_from`, which count and list
   name and text matches separately (a file can be in both).

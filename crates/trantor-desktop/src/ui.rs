@@ -23,7 +23,9 @@ use trantor_app::{
     AiAnswerState, AiTest, AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp,
     SearchOverview, SearchSection, SemanticState, ai_copy, semantic_copy,
 };
-use trantor_desktop::state::{ChatTurn, DesktopState, ListItem, View, download_progress};
+use trantor_desktop::state::{
+    ChatTurn, DesktopState, ListItem, View, download_progress, with_thousands,
+};
 use trantor_domain::{FileId, FileState, MatchKind, RootState, Timestamp};
 
 const REFRESH_EVERY: Duration = Duration::from_millis(1500);
@@ -137,18 +139,6 @@ fn dup_hover(d: DuplicateStat, pending: u64) -> String {
         ));
     }
     s
-}
-
-fn with_thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// What the right-click menu on a file asked for.
@@ -2886,6 +2876,22 @@ impl TrantorApp {
                         ));
                     if self.state.ai.working_on.is_some() && !self.state.ai.paused {
                         ui.spinner();
+                    }
+                    ui.separator();
+                }
+                if let Some(badge) = self.state.ai_badge() {
+                    let text = if badge.configured {
+                        RichText::new(badge.text).color(AI_COLOR).strong()
+                    } else {
+                        RichText::new(badge.text).weak()
+                    };
+                    if ui
+                        .add(egui::Label::new(text).sense(egui::Sense::click()))
+                        .on_hover_text(badge.tooltip)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.state.open_settings();
                     }
                     ui.separator();
                 }
