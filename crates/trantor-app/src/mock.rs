@@ -84,6 +84,7 @@ fn sample_file(root: &ScanRoot, id: FileId, rel: &str, size: u64, state: FileSta
         extractor: ExtractorStatus::Pending,
         content_hash: HashState::NotHashed,
         last_seen_generation: root.scan_generation,
+        detected_type: None,
     }
 }
 
@@ -129,6 +130,7 @@ impl AppCommands for MockApp {
             .filter_map(|file| {
                 let (match_kind, score) = score(file, &needle)?;
                 Some(SearchHit {
+                    detected_type: None,
                     file_id: file.id,
                     root_id: file.root_id,
                     path: file.path.clone(),

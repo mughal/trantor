@@ -70,6 +70,9 @@ struct Shared {
     owner: String,
     #[cfg(feature = "semantic")]
     semantic: Arc<crate::semantic::Engine>,
+    /// Optional file-type model (downloaded on request).
+    #[cfg(feature = "semantic")]
+    filetypes: Arc<crate::filetype::model::Engine>,
     #[cfg(feature = "llm")]
     ai: Arc<crate::ai::Engine>,
 }
@@ -156,17 +159,20 @@ impl LocalApp {
             keys.unwrap_or_else(trantor_llm::secret::system_store),
         ));
         #[cfg(feature = "semantic")]
-        let semantic = Arc::new(crate::semantic::Engine::new(
-            &store,
-            store.path().map_or_else(
-                || std::env::temp_dir().join("trantor-models"),
-                crate::semantic::models_dir_for,
-            ),
-        ));
+        let models_dir = store.path().map_or_else(
+            || std::env::temp_dir().join("trantor-models"),
+            crate::semantic::models_dir_for,
+        );
+        #[cfg(feature = "semantic")]
+        let filetypes = Arc::new(crate::filetype::model::Engine::new(models_dir.clone()));
+        #[cfg(feature = "semantic")]
+        let semantic = Arc::new(crate::semantic::Engine::new(&store, models_dir));
         let start_paused = matches!(store.setting(PAUSED_SETTING), Ok(Some(_)));
         let shared = Arc::new(Shared {
             #[cfg(feature = "semantic")]
             semantic,
+            #[cfg(feature = "semantic")]
+            filetypes,
             #[cfg(feature = "llm")]
             ai,
             store,
@@ -314,7 +320,7 @@ fn worker_loop(shared: &Shared) {
                 if n > 0 {
                     Ok(n)
                 } else {
-                    Ok(run_hashing(shared)? + run_embedding(shared)?)
+                    Ok(run_type_checks(shared)? + run_hashing(shared)? + run_embedding(shared)?)
                 }
             }) {
                 Ok(n) if n > 0 => {}
@@ -356,6 +362,21 @@ fn run_extraction(shared: &Shared) -> TrantorResult<u32> {
     Ok(result?.processed())
 }
 
+/// Tell file types from content (first bytes; the optional model when it
+/// is installed). A batch at a time.
+fn run_type_checks(shared: &Shared) -> TrantorResult<u32> {
+    let stop = || shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire);
+    #[cfg(feature = "semantic")]
+    let model = shared.filetypes.get();
+    #[cfg(feature = "semantic")]
+    let model = model
+        .as_deref()
+        .map(|m| m as &dyn crate::filetype::TypeModel);
+    #[cfg(not(feature = "semantic"))]
+    let model = None;
+    crate::filetype::check_batch(&shared.store, model, &stop)
+}
+
 fn run_hashing(shared: &Shared) -> TrantorResult<u32> {
     let stop = || shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire);
     Ok(crate::dupes::hash_batch(&shared.store, &stop)?.processed())
@@ -389,6 +410,7 @@ fn meaning_summary(shared: &Shared, req: &SearchRequest) -> crate::SectionSummar
         capped: false,
         unavailable: Some("Search by meaning is not in this build".into()),
         top: Vec::new(),
+        languages: Vec::new(),
     };
     #[cfg(feature = "semantic")]
     {
@@ -397,6 +419,7 @@ fn meaning_summary(shared: &Shared, req: &SearchRequest) -> crate::SectionSummar
             Some(Ok(page)) => {
                 out.capped = page.hits.len() as u64 >= u64::from(req.limit);
                 out.counts = crate::overview::count_hits(&page.hits);
+                out.languages = crate::overview::hit_languages(&page.hits);
                 out.top = page
                     .hits
                     .iter()
@@ -674,6 +697,54 @@ impl AppCommands for LocalApp {
         Ok(CategoryCounts::from_extension_counts(&rows))
     }
 
+    fn code_languages(&self, root: Option<RootId>) -> TrantorResult<Vec<(String, u64)>> {
+        let rows = self.shared.store.extension_counts(root)?;
+        Ok(crate::browse::language_counts(&rows))
+    }
+
+    fn file_type_status(&self) -> crate::FileTypeStatus {
+        #[cfg(feature = "semantic")]
+        {
+            self.shared.filetypes.status(&self.shared.store)
+        }
+        #[cfg(not(feature = "semantic"))]
+        {
+            let c = self
+                .shared
+                .store
+                .kind_counts(crate::filetype::SIGNATURE_CHECK)
+                .unwrap_or_default();
+            crate::FileTypeStatus {
+                checked: c.checked,
+                pending: c.pending,
+                by_signature: c.by_signature,
+                by_magika: c.by_magika,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[cfg(feature = "semantic")]
+    fn download_file_type_model(&self) -> TrantorResult<()> {
+        self.shared.filetypes.start_download()?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic")]
+    fn cancel_file_type_download(&self) {
+        self.shared.filetypes.cancel_download();
+    }
+
+    fn detected_type(&self, file: trantor_domain::FileId) -> TrantorResult<Option<(String, bool)>> {
+        Ok(self.shared.store.file_kind(file)?.map(|(k, src)| {
+            (
+                crate::filetype::describe(&k),
+                src == trantor_storage::KindSource::Magika,
+            )
+        }))
+    }
+
     fn list_files(&self, request: &BrowseRequest) -> TrantorResult<BrowsePage> {
         check_limit(request.limit)?;
         let filter = filter_for(request.root, request.category);
@@ -775,10 +846,15 @@ impl AppCommands for LocalApp {
         let store = &self.shared.store;
         let req = request_for(query, roots);
         let counted = |source| {
-            store
-                .count_by_extension(&req, source)
-                .map(|rows| CategoryCounts::from_extension_counts(&rows))
+            store.count_by_extension(&req, source).map(|rows| {
+                (
+                    CategoryCounts::from_extension_counts(&rows),
+                    crate::browse::language_counts(&rows),
+                )
+            })
         };
+        let (name_counts, name_langs) = counted(HitSource::Names)?;
+        let (text_counts, text_langs) = counted(HitSource::Content)?;
         let mut top_req = req.clone();
         top_req.limit = crate::overview::TOP_FILES as u32;
         let top = |source| -> TrantorResult<Vec<crate::TopFile>> {
@@ -799,14 +875,16 @@ impl AppCommands for LocalApp {
         let mut sections = vec![
             SectionSummary {
                 section: SearchSection::Names,
-                counts: counted(HitSource::Names)?,
+                counts: name_counts,
+                languages: name_langs,
                 capped: false,
                 unavailable: None,
                 top: top(HitSource::Names)?,
             },
             SectionSummary {
                 section: SearchSection::Content,
-                counts: counted(HitSource::Content)?,
+                counts: text_counts,
+                languages: text_langs,
                 capped: false,
                 unavailable: None,
                 top: top(HitSource::Content)?,

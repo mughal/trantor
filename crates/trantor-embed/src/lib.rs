@@ -20,6 +20,7 @@
 pub mod catalog;
 #[cfg(feature = "download")]
 pub mod download;
+pub mod magika;
 mod onnx;
 
 pub use onnx::{OnnxEmbedder, ort_status};

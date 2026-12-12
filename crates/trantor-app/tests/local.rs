@@ -550,3 +550,83 @@ fn search_by_meaning_loads_while_indexing_is_paused() {
     assert!(app.is_paused());
     assert!(wait_for(&app, |a| a.semantic_status().state == SemanticState::Ready));
 }
+
+#[test]
+fn programs_and_code_are_grouped_by_content_and_language() {
+    use trantor_app::{BrowseRequest, SearchSection};
+    let files = tempfile::tempdir().expect("files");
+    // A renamed Windows program (synthetic header only), TypeScript and
+    // Java code, a script without extension and a video named ".ts".
+    let mut pe = vec![0u8; 256];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x3C] = 0x80;
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let mut video = vec![0u8; 600];
+    for i in [0, 188, 376] {
+        video[i] = 0x47;
+    }
+    let entries: Vec<(&str, Vec<u8>)> = vec![
+        ("budget tool.txt", pe),
+        ("budget.ts", b"export const budget = 1;\n".to_vec()),
+        ("Budget.java", b"public class Budget {}\n".to_vec()),
+        (
+            "budget-sync",
+            b"#!/usr/bin/env python3\nprint('ok')\n".to_vec(),
+        ),
+        ("budget clip.ts", video),
+        ("budget.docx", b"x".to_vec()),
+    ];
+    for (rel, bytes) in &entries {
+        std::fs::write(files.path().join(rel), bytes).expect("write");
+    }
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("add");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    // Before the content check, names decide.
+    let c = app.category_counts(None).expect("counts");
+    assert_eq!((c.code, c.programs, c.docs), (3, 0, 2));
+    let n = trantor_app::filetype::check_batch(app.store(), None, &|| false).expect("check");
+    assert_eq!(n, 6);
+    let c = app.category_counts(None).expect("counts");
+    assert_eq!(
+        (c.code, c.programs, c.videos, c.docs, c.others),
+        (3, 1, 1, 1, 0),
+        "program renamed .txt, script without extension, video named .ts"
+    );
+    assert_eq!(
+        app.code_languages(None).expect("langs"),
+        vec![
+            ("Java".to_owned(), 1),
+            ("Python".to_owned(), 1),
+            ("TypeScript".to_owned(), 1)
+        ]
+    );
+    let programs = app
+        .list_files(&BrowseRequest {
+            category: Some(FileCategory::Programs),
+            ..BrowseRequest::default()
+        })
+        .expect("list");
+    assert_eq!(programs.files.len(), 1);
+    let id = programs.files[0].id;
+    assert_eq!(
+        app.detected_type(id).expect("detected"),
+        Some(("a Windows program".to_owned(), false))
+    );
+    let o = app.search_overview("budget", &[]).expect("overview");
+    let names = o.section(SearchSection::Names).expect("names");
+    assert_eq!((names.counts.code, names.counts.programs), (3, 1));
+    assert_eq!(names.languages.len(), 3);
+    let status = app.file_type_status();
+    assert_eq!(
+        (status.checked, status.pending, status.by_signature),
+        (6, 0, 3)
+    );
+    assert_ne!(
+        status.magika,
+        trantor_app::MagikaState::Ready,
+        "the model is never downloaded by itself"
+    );
+}

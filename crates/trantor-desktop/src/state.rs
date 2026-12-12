@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
     AiAnswerState, AiConfig, AiStatus, AiTest, AppCommands, BrowseOrder, BrowseRequest,
-    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, IndexHealth, MatchCount,
-    SearchOverview, SearchSection, SemanticState, SemanticStatus, ai_copy, semantic_copy,
-    suggested_folders,
+    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, FileTypeStatus, IndexHealth,
+    MatchCount, SearchOverview, SearchSection, SemanticState, SemanticStatus, ai_copy,
+    semantic_copy, suggested_folders,
 };
 use trantor_domain::{
     FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
@@ -166,7 +166,7 @@ impl ListItem {
         Self {
             file_id: f.id,
             root_id: f.root_id,
-            category: FileCategory::of_extension(f.extension.as_deref()),
+            category: FileCategory::of_extension(f.type_key()),
             extension: f.extension,
             name,
             folder,
@@ -189,7 +189,9 @@ impl ListItem {
         Self {
             file_id: h.file_id,
             root_id: h.root_id,
-            category: FileCategory::of_extension(extension.as_deref()),
+            category: FileCategory::of_extension(
+                h.detected_type.as_deref().or(extension.as_deref()),
+            ),
             extension,
             name: h.file_name,
             folder,
@@ -283,6 +285,10 @@ pub struct DesktopState<A: AppCommands> {
     /// Most recently modified files for the dashboard.
     pub recent: Vec<ListItem>,
     pub counts: CategoryCounts,
+    /// Code files per language, for the Code tile.
+    pub languages: Vec<(String, u64)>,
+    /// File-type checks and the optional model (Settings).
+    pub filetypes: FileTypeStatus,
     /// Duplicate sets per file type for the selected folder(s).
     pub dupes: DuplicateCounts,
     /// Sets in the open duplicates listing, and bytes the extra copies use.
@@ -326,6 +332,10 @@ pub struct DesktopState<A: AppCommands> {
     pub ai_editing: bool,
     /// AI summary of the selected file (file, summary if any).
     pub summary: Option<(FileId, Option<FileSummary>)>,
+    /// What the selected file's content showed it to be, when that differs
+    /// from its extension ("a Windows program"), and whether the file-type
+    /// model said so.
+    pub detected: Option<(FileId, Option<(String, bool)>)>,
     /// Searches made in the search panel this session, oldest first.
     pub chat: Vec<ChatTurn>,
     /// Result tabs opened from cards, in tab-strip order.
@@ -364,6 +374,8 @@ impl<A: AppCommands> DesktopState<A> {
             selected: None,
             recent: Vec::new(),
             counts: CategoryCounts::default(),
+            languages: Vec::new(),
+            filetypes: FileTypeStatus::default(),
             dupes: DuplicateCounts::default(),
             dup_sets: 0,
             dup_extra_bytes: 0,
@@ -388,6 +400,7 @@ impl<A: AppCommands> DesktopState<A> {
             ai_tested: None,
             ai_editing: false,
             summary: None,
+            detected: None,
             chat: Vec::new(),
             tabs: Vec::new(),
             next_tab: 1,
@@ -442,6 +455,18 @@ impl<A: AppCommands> DesktopState<A> {
             self.awaiting_model = true;
         }
         self.load_semantic();
+    }
+
+    /// Download the file-type model (the user pressed Download).
+    pub fn download_type_model(&mut self) {
+        self.error = None;
+        self.report(self.app.download_file_type_model());
+        self.filetypes = self.app.file_type_status();
+    }
+
+    pub fn cancel_type_download(&mut self) {
+        self.app.cancel_file_type_download();
+        self.filetypes = self.app.file_type_status();
     }
 
     pub fn cancel_download(&mut self) {
@@ -634,6 +659,7 @@ impl<A: AppCommands> DesktopState<A> {
     pub fn sync_summary(&mut self, force: bool) {
         let Some(id) = self.selected_item().map(|i| i.file_id) else {
             self.summary = None;
+            self.detected = None;
             return;
         };
         if !force && self.summary.as_ref().is_some_and(|(f, _)| *f == id) {
@@ -641,6 +667,8 @@ impl<A: AppCommands> DesktopState<A> {
         }
         let s = self.app.file_summary(id).ok().flatten();
         self.summary = Some((id, s));
+        let d = self.app.detected_type(id).ok().flatten();
+        self.detected = Some((id, d));
     }
 
     /// Count the search's words in the selected file when an exact-words
@@ -776,6 +804,10 @@ impl<A: AppCommands> DesktopState<A> {
         if let Some(c) = self.report(self.app.category_counts(self.root_filter)) {
             self.counts = c;
         }
+        if let Some(l) = self.report(self.app.code_languages(self.root_filter)) {
+            self.languages = l;
+        }
+        self.filetypes = self.app.file_type_status();
         let dupes_before = self.dupes.all;
         if let Some(d) = self.report(self.app.duplicate_counts(self.root_filter)) {
             self.dupes = d;
@@ -1106,6 +1138,9 @@ impl<A: AppCommands> DesktopState<A> {
         self.root_filter = root;
         if let Some(c) = self.report(self.app.category_counts(root)) {
             self.counts = c;
+        }
+        if let Some(l) = self.report(self.app.code_languages(root)) {
+            self.languages = l;
         }
         if self.view == View::Setup {
             self.view = View::Dashboard;

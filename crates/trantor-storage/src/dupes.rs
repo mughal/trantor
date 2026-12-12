@@ -16,6 +16,7 @@ use crate::clock::timestamp_to_ns;
 use crate::codec::{col_u64, u64_col};
 use crate::content::still_current;
 use crate::files::{FILE_COLUMNS, row_to_file};
+use crate::kinds::TYPE_KEY_SQL;
 use crate::store::Store;
 use crate::to_err;
 use rusqlite::params;
@@ -161,9 +162,9 @@ impl Store {
                        JOIN roots r ON r.id = f.root_id \
                        WHERE {where_sql} AND f.content_hash IS NOT NULL \
                        GROUP BY f.content_hash HAVING COUNT(*) > 1) \
-                     SELECT f.content_hash, f.ext, COUNT(*), MAX(f.size) FROM files f \
+                     SELECT f.content_hash, {TYPE_KEY_SQL} AS t, COUNT(*), MAX(f.size) FROM files f \
                        JOIN roots r ON r.id = f.root_id JOIN d ON d.h = f.content_hash \
-                     WHERE {where_sql} GROUP BY f.content_hash, f.ext"
+                     WHERE {where_sql} GROUP BY f.content_hash, t"
                 ))
                 .map_err(to_err)?;
             let rows = stmt

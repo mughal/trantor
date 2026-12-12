@@ -12,6 +12,7 @@ pub mod browse;
 pub mod content;
 pub mod dupes;
 pub mod facts;
+pub mod filetype;
 pub mod local;
 pub mod mock;
 pub mod overview;
@@ -24,7 +25,10 @@ pub mod suggest;
 pub use ai_types::{
     AiAnswer, AiAnswerState, AiConfig, AiSource, AiStatus, AiTest, FileSummary, ai_copy,
 };
-pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory};
+pub use browse::{
+    BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory, code_language,
+    language_counts, languages_line,
+};
 pub use dupes::{DuplicateCounts, DuplicateStat};
 pub use local::{LocalApp, LocalOptions};
 pub use mock::MockApp;
@@ -106,6 +110,38 @@ pub enum SemanticState {
     Ready,
     /// Download or loading failed; the message says why.
     Failed(String),
+}
+
+/// State of the optional file-type model (Magika).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MagikaState {
+    /// Not in this build.
+    #[default]
+    Unavailable,
+    /// Not downloaded; Settings offers a Download button.
+    NotInstalled,
+    Downloading {
+        done: u64,
+        total: u64,
+    },
+    /// On this computer and used for files whose name says nothing.
+    Ready,
+    Failed(String),
+}
+
+/// What Settings shows about telling file types from content.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileTypeStatus {
+    pub magika: MagikaState,
+    /// Size of the model download, in bytes.
+    pub download_bytes: u64,
+    /// Files checked, and still to check.
+    pub checked: u64,
+    pub pending: u64,
+    /// Files placed in another group than their extension says, by their
+    /// first bytes and by the model.
+    pub by_signature: u64,
+    pub by_magika: u64,
 }
 
 /// What the settings screen shows about semantic search.
@@ -220,6 +256,34 @@ pub trait AppCommands: Send + Sync {
             category,
         ))
     }
+    /// Code files per language ("TypeScript", 120), most first.
+    fn code_languages(&self, _root: Option<RootId>) -> TrantorResult<Vec<(String, u64)>> {
+        Ok(Vec::new())
+    }
+
+    /// File-type checks and the optional model, for Settings.
+    fn file_type_status(&self) -> FileTypeStatus {
+        FileTypeStatus::default()
+    }
+
+    /// Download the file-type model (only ever on the user's request).
+    fn download_file_type_model(&self) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "The file-type model is not available in this build",
+        ))
+    }
+
+    fn cancel_file_type_download(&self) {}
+
+    /// What a file's content showed it to be, when that differs from its
+    /// extension ("a Windows program"), and whether the model said so.
+    fn detected_type(
+        &self,
+        _file: trantor_domain::FileId,
+    ) -> TrantorResult<Option<(String, bool)>> {
+        Ok(None)
+    }
+
     fn pause_indexing(&self) -> TrantorResult<()>;
     fn resume_indexing(&self) -> TrantorResult<()>;
     fn is_paused(&self) -> bool;

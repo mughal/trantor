@@ -455,6 +455,7 @@ impl Engine {
 
 fn to_hit(h: SemanticHit) -> SearchHit {
     SearchHit {
+        detected_type: h.file.detected_type.clone(),
         file_id: h.file.id,
         root_id: h.file.root_id,
         path: h.file.path,

@@ -21,10 +21,10 @@ use trantor_domain::{
 pub(crate) const FILE_COLUMNS: &str = "f.id, f.root_id, f.display_path, f.path_raw, f.rel_path, \
      f.volume_serial, f.file_ref, f.size, f.mtime_ns, f.ctime_ns, f.ext, f.mime, f.state, \
      r.state, f.stage, f.extract_status, f.extract_detail, f.extractor_version, f.content_hash, \
-     f.last_seen_generation, f.skip_reason";
+     f.last_seen_generation, f.skip_reason, f.kind";
 
 /// Number of columns in [`FILE_COLUMNS`].
-pub(crate) const FILE_COLUMN_COUNT: usize = 21;
+pub(crate) const FILE_COLUMN_COUNT: usize = 22;
 
 pub(crate) fn row_to_file(row: &rusqlite::Row<'_>) -> TrantorResult<FileRecord> {
     let e = to_err;
@@ -97,6 +97,7 @@ pub(crate) fn row_to_file(row: &rusqlite::Row<'_>) -> TrantorResult<FileRecord> 
         extractor,
         content_hash: hash.map_or(HashState::NotHashed, |h| HashState::Hashed(hex(&h))),
         last_seen_generation: col_u64(row.get(19).map_err(e)?),
+        detected_type: row.get(21).map_err(e)?,
     })
 }
 

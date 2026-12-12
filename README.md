@@ -100,14 +100,26 @@ Password-protected, damaged, scanned (image-only) and legacy `.doc`/`.ppt`
 files are still found by name and are counted as "could not be read".
 
 Semantic (meaning-based) search is optional and off until you download the
-built-in English model (BGE small, about 134 MB, from Hugging Face; this is
-Trantor's only network access and happens only when you ask) or point
+built-in English model (BGE small, about 134 MB, from Hugging Face; model
+downloads are Trantor's only network access and happen only when you ask) or point
 Trantor at your own ONNX embedding model folder. Everything then runs
 offline: documents are embedded in the background and a search for "pump
 pressure problems" also finds a report that only says "the reservoir pump
 lost pressure". File-name matches always come first. If the model is already
 on disk (an earlier download, even one interrupted just before it finished
 installing), a new Trantor build uses it without downloading again.
+
+Files are grouped as Docs, Sheets, PDFs, Images, Videos, Code (split by
+language: "5 TypeScript, 4 Java...") and Programs (exe, dll, msi and other
+programs and installers). Besides the extension, Trantor reads the first
+bytes of every file, so a program renamed to `.txt` still counts as a
+program, a `#!` script without extension counts as code, and an MPEG video
+named `.ts` is not taken for TypeScript. Optionally, Settings > File types
+offers Google's [Magika](https://github.com/google/magika) file-type model
+(Apache-2.0, about 3 MB, pinned to a fixed commit and checked against its
+SHA-256). It is never bundled or downloaded by itself; once you press
+Download, files whose name says nothing useful (no extension, or one Trantor
+does not group) are identified from their content, offline.
 
 The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
 (override with `TRANTOR_DATA_DIR`). The core builds without optional

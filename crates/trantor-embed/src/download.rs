@@ -4,13 +4,177 @@
 //! when everything matches. Nothing about the user is sent; it is a plain
 //! HTTPS GET of public files.
 
-use crate::catalog::{BuiltinModel, Digest};
+use crate::catalog::{BuiltinModel, Digest, ModelFile};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use trantor_domain::{CancelToken, ErrorKind, TrantorError, TrantorResult};
+
+/// A set of pinned files downloaded together into `models_dir/<id>`, with
+/// a small marker file written last (a model's configuration). The folder
+/// counts as installed only when every file and the marker are there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSet {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub files: &'static [ModelFile],
+    /// Name of the marker file inside the folder.
+    pub marker: &'static str,
+    /// Its contents.
+    pub marker_contents: String,
+}
+
+impl FileSet {
+    /// The download of a built-in embedding model.
+    #[must_use]
+    pub fn of_model(model: &BuiltinModel) -> Self {
+        Self {
+            id: model.id,
+            display_name: model.display_name,
+            files: model.files,
+            marker: crate::CONFIG_FILE,
+            marker_contents: serde_json::to_string_pretty(&model.config()).unwrap_or_default(),
+        }
+    }
+
+    /// Total download size in bytes.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// Folder of the installed set.
+    #[must_use]
+    pub fn dir(&self, models_dir: &Path) -> PathBuf {
+        models_dir.join(self.id)
+    }
+
+    fn partial_dir(&self, models_dir: &Path) -> PathBuf {
+        models_dir.join(format!(".{}.partial", self.id))
+    }
+
+    /// Whether every file is installed.
+    #[must_use]
+    pub fn is_installed(&self, models_dir: &Path) -> bool {
+        let dir = self.dir(models_dir);
+        self.files.iter().all(|f| dir.join(f.name).is_file()) && dir.join(self.marker).is_file()
+    }
+
+    /// True when every file of an earlier download is on disk at its full
+    /// size but was never checked and moved into place (the app closed at
+    /// the last moment). [`Self::finish_from_disk`] completes it offline.
+    #[must_use]
+    pub fn partial_is_complete(&self, models_dir: &Path) -> bool {
+        let tmp = self.partial_dir(models_dir);
+        self.files.iter().all(|f| {
+            std::fs::metadata(tmp.join(f.name)).is_ok_and(|m| m.is_file() && m.len() == f.size)
+        })
+    }
+
+    /// Usable without downloading anything: installed, or fully
+    /// downloaded and only waiting for its checksum check.
+    #[must_use]
+    pub fn is_on_disk(&self, models_dir: &Path) -> bool {
+        self.is_installed(models_dir) || self.partial_is_complete(models_dir)
+    }
+
+    /// Download the files (resuming an earlier attempt), check them and
+    /// move them into place. `progress(done, total)` is called as bytes
+    /// arrive. Returns the folder.
+    pub fn download(
+        &self,
+        models_dir: &Path,
+        progress: &dyn Fn(u64, u64),
+        cancel: &CancelToken,
+    ) -> TrantorResult<PathBuf> {
+        let dest = self.dir(models_dir);
+        if self.is_installed(models_dir) {
+            return Ok(dest);
+        }
+        // Partial files are kept, so pressing Download again resumes.
+        let tmp = self.partial_dir(models_dir);
+        std::fs::create_dir_all(&tmp)?;
+        let total = self.size();
+        let mut done = 0u64;
+        let agent = ureq::Agent::config_builder()
+            .user_agent("trantor-model-download")
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            // A stalled connection is dropped and resumed rather than hanging.
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .build()
+            .new_agent();
+        for f in self.files {
+            let path = tmp.join(f.name);
+            let before = done;
+            fetch_resumable(&agent, f.url, f.name, f.size, &path, cancel, &|got| {
+                progress(before + got, total);
+            })?;
+            done = before + std::fs::metadata(&path)?.len();
+        }
+        self.install_verified(models_dir, &tmp)
+    }
+
+    /// Install a complete earlier download from disk: check each file
+    /// against its pinned digest and move the folder into place. Never
+    /// touches the network. Returns the folder.
+    pub fn finish_from_disk(&self, models_dir: &Path) -> TrantorResult<PathBuf> {
+        if self.is_installed(models_dir) {
+            return Ok(self.dir(models_dir));
+        }
+        if !self.partial_is_complete(models_dir) {
+            return Err(TrantorError::new(
+                ErrorKind::NotFound,
+                format!("{} is not fully downloaded", self.display_name),
+            ));
+        }
+        self.install_verified(models_dir, &self.partial_dir(models_dir))
+    }
+
+    /// Check every file in `tmp` against its digest, write the marker and
+    /// rename `tmp` to the folder.
+    fn install_verified(&self, models_dir: &Path, tmp: &Path) -> TrantorResult<PathBuf> {
+        let dest = self.dir(models_dir);
+        for f in self.files {
+            let path = tmp.join(f.name);
+            // SHA-256 is computed from the finished file (a resumed
+            // download has no single stream to hash).
+            let mut hasher = Sha256::new();
+            let mut file = std::fs::File::open(&path)?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let ok = match f.digest {
+                Digest::Sha256(want) => hex(&hasher.finalize()) == want,
+                Digest::GitBlobSha1(want) => {
+                    let bytes = std::fs::read(&path)?;
+                    hex(&git_blob_sha1(&bytes)) == want
+                }
+            };
+            if !ok {
+                let _ = std::fs::remove_dir_all(tmp);
+                return Err(TrantorError::new(
+                    ErrorKind::InvalidInput,
+                    format!("{} failed its checksum; nothing was installed", f.name),
+                ));
+            }
+        }
+        std::fs::write(tmp.join(self.marker), &self.marker_contents)?;
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        std::fs::rename(tmp, &dest)?;
+        Ok(dest)
+    }
+}
 
 /// Folder a built-in model lives in under `models_dir`.
 #[must_use]
@@ -21,8 +185,7 @@ pub fn model_dir(models_dir: &Path, model: &BuiltinModel) -> PathBuf {
 /// Whether the model is fully downloaded.
 #[must_use]
 pub fn is_installed(models_dir: &Path, model: &BuiltinModel) -> bool {
-    let dir = model_dir(models_dir, model);
-    model.files.iter().all(|f| dir.join(f.name).is_file()) && dir.join(crate::CONFIG_FILE).is_file()
+    FileSet::of_model(model).is_installed(models_dir)
 }
 
 /// Download `model` into `models_dir/<id>`. `progress(done, total)` is
@@ -33,115 +196,24 @@ pub fn download(
     progress: &dyn Fn(u64, u64),
     cancel: &CancelToken,
 ) -> TrantorResult<PathBuf> {
-    let dest = model_dir(models_dir, model);
-    if is_installed(models_dir, model) {
-        return Ok(dest);
-    }
-    // Partial files are kept, so pressing Download again resumes.
-    let tmp = partial_dir(models_dir, model);
-    std::fs::create_dir_all(&tmp)?;
-    let total = model.download_size();
-    let mut done = 0u64;
-    let agent = ureq::Agent::config_builder()
-        .user_agent("trantor-model-download")
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        // A stalled connection is dropped and resumed rather than hanging.
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .build()
-        .new_agent();
-    for f in model.files {
-        let path = tmp.join(f.name);
-        let before = done;
-        fetch_resumable(&agent, f.url, f.name, f.size, &path, cancel, &|got| {
-            progress(before + got, total);
-        })?;
-        done = before + std::fs::metadata(&path)?.len();
-    }
-    install_verified(models_dir, model, &tmp)
+    FileSet::of_model(model).download(models_dir, progress, cancel)
 }
 
-/// Folder holding an unfinished download of `model`.
-fn partial_dir(models_dir: &Path, model: &BuiltinModel) -> PathBuf {
-    models_dir.join(format!(".{}.partial", model.id))
-}
-
-/// True when every file of an earlier download is on disk at its full
-/// size but was never checked and moved into place (the app closed at the
-/// last moment). [`finish_from_disk`] completes it without the network.
+/// See [`FileSet::partial_is_complete`].
 #[must_use]
 pub fn partial_is_complete(models_dir: &Path, model: &BuiltinModel) -> bool {
-    let tmp = partial_dir(models_dir, model);
-    model.files.iter().all(|f| {
-        std::fs::metadata(tmp.join(f.name)).is_ok_and(|m| m.is_file() && m.len() == f.size)
-    })
+    FileSet::of_model(model).partial_is_complete(models_dir)
 }
 
-/// Whether the model can be used without downloading anything: installed,
-/// or fully downloaded and only waiting for its checksum check.
+/// See [`FileSet::is_on_disk`].
 #[must_use]
 pub fn is_on_disk(models_dir: &Path, model: &BuiltinModel) -> bool {
-    is_installed(models_dir, model) || partial_is_complete(models_dir, model)
+    FileSet::of_model(model).is_on_disk(models_dir)
 }
 
-/// Install a complete earlier download from disk: check each file against
-/// its pinned digest and move the folder into place. Never touches the
-/// network. Returns the model folder.
+/// See [`FileSet::finish_from_disk`].
 pub fn finish_from_disk(models_dir: &Path, model: &BuiltinModel) -> TrantorResult<PathBuf> {
-    if is_installed(models_dir, model) {
-        return Ok(model_dir(models_dir, model));
-    }
-    if !partial_is_complete(models_dir, model) {
-        return Err(TrantorError::new(
-            ErrorKind::NotFound,
-            format!("{} is not fully downloaded", model.display_name),
-        ));
-    }
-    install_verified(models_dir, model, &partial_dir(models_dir, model))
-}
-
-/// Check every file in `tmp` against its digest, write the model's
-/// configuration and rename `tmp` to the model folder.
-fn install_verified(models_dir: &Path, model: &BuiltinModel, tmp: &Path) -> TrantorResult<PathBuf> {
-    let dest = model_dir(models_dir, model);
-    for f in model.files {
-        let path = tmp.join(f.name);
-        // SHA-256 is computed from the finished file (a resumed download
-        // has no single stream to hash).
-        let mut hasher = Sha256::new();
-        let mut file = std::fs::File::open(&path)?;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let ok = match f.digest {
-            Digest::Sha256(want) => hex(&hasher.finalize()) == want,
-            Digest::GitBlobSha1(want) => {
-                let bytes = std::fs::read(&path)?;
-                hex(&git_blob_sha1(&bytes)) == want
-            }
-        };
-        if !ok {
-            let _ = std::fs::remove_dir_all(tmp);
-            return Err(TrantorError::new(
-                ErrorKind::InvalidInput,
-                format!("{} failed its checksum; nothing was installed", f.name),
-            ));
-        }
-    }
-    let cfg = serde_json::to_string_pretty(&model.config())
-        .map_err(|e| TrantorError::internal(e.to_string()))?;
-    std::fs::write(tmp.join(crate::CONFIG_FILE), cfg)?;
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
-    std::fs::rename(tmp, &dest)?;
-    Ok(dest)
+    FileSet::of_model(model).finish_from_disk(models_dir)
 }
 
 /// Attempts per file; each resumes where the last one stopped.
@@ -316,7 +388,7 @@ mod tests {
         let d = tempfile::tempdir().expect("dir");
         let model = crate::catalog::default_model();
         assert!(!is_on_disk(d.path(), model));
-        let tmp = partial_dir(d.path(), model);
+        let tmp = FileSet::of_model(model).partial_dir(d.path());
         std::fs::create_dir_all(&tmp).expect("mkdir");
         for f in model.files {
             std::fs::write(tmp.join(f.name), b"short").expect("write");

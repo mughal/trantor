@@ -107,5 +107,5 @@ fn schema_version_is_latest() {
         store.schema_version().expect("v"),
         trantor_storage::latest_version()
     );
-    assert_eq!(trantor_storage::latest_version(), 6);
+    assert_eq!(trantor_storage::latest_version(), 7);
 }

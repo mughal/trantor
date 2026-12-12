@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use trantor_app::facts::{FileFacts, file_facts};
 use trantor_app::{
     AiAnswerState, AiTest, AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp,
-    SearchOverview, SearchSection, SemanticState, ai_copy, semantic_copy,
+    MagikaState, SearchOverview, SearchSection, SemanticState, ai_copy, languages_line,
+    semantic_copy,
 };
 use trantor_desktop::state::{
     ChatTurn, DesktopState, ListItem, View, download_progress, with_thousands,
@@ -77,6 +78,8 @@ pub fn category_color(c: FileCategory) -> Color32 {
         FileCategory::Pdfs => Color32::from_rgb(0xE5, 0x48, 0x4D),
         FileCategory::Images => Color32::from_rgb(0x8E, 0x4E, 0xC6),
         FileCategory::Videos => Color32::from_rgb(0xF7, 0x6B, 0x15),
+        FileCategory::Code => Color32::from_rgb(0x47, 0x55, 0x69),
+        FileCategory::Programs => Color32::from_rgb(0xDB, 0x27, 0x77),
         FileCategory::Others => Color32::from_rgb(0x12, 0xA5, 0x94),
     }
 }
@@ -318,7 +321,12 @@ fn top_file_row(
     out: &mut Option<ReplyClick>,
 ) {
     let h = &top.hit;
-    let cat = FileCategory::of_extension(ext_of_name(&h.file_name).as_deref());
+    let cat = FileCategory::of_extension(
+        h.detected_type
+            .clone()
+            .or_else(|| ext_of_name(&h.file_name))
+            .as_deref(),
+    );
     let color = section_color(section);
     // A leading figure in the section's color ("3×", "83%"), then a weak
     // detail line (folder or the text around the match).
@@ -407,7 +415,7 @@ fn item_of(h: &trantor_domain::SearchHit) -> ListItem {
         size_bytes: h.size_bytes,
         modified_at: h.modified_at,
         state: h.state,
-        category: FileCategory::of_extension(extension.as_deref()),
+        category: FileCategory::of_extension(h.detected_type.as_deref().or(extension.as_deref())),
         extension,
         match_kind: Some(h.match_kind),
         excerpt: h.excerpt.clone(),
@@ -482,6 +490,13 @@ fn section_card(
                     }
                 }
             });
+            if !sec.languages.is_empty() {
+                ui.label(
+                    RichText::new(format!("Code: {}", languages_line(&sec.languages, 3)))
+                        .size(12.5)
+                        .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                );
+            }
             ui.add_space(2.0);
             for top in &sec.top {
                 top_file_row(ui, sec.section, top, out);
@@ -579,6 +594,8 @@ struct TrantorApp {
     facts_pending: Option<(FileId, mpsc::Receiver<FileFacts>)>,
     /// The search composer had keyboard focus last frame (for its outline).
     composer_focused: bool,
+    /// Scroll Settings to the file-type section once (Index > File types).
+    show_file_types: bool,
 }
 
 impl TrantorApp {
@@ -596,6 +613,7 @@ impl TrantorApp {
             facts: None,
             facts_pending: None,
             composer_focused: false,
+            show_file_types: false,
         }
     }
 
@@ -778,6 +796,11 @@ impl TrantorApp {
                 if ui.button("Search by meaning…").clicked() {
                     ui.close();
                     self.state.open_settings();
+                }
+                if ui.button("File types…").clicked() {
+                    ui.close();
+                    self.state.open_settings();
+                    self.show_file_types = true;
                 }
                 if ui.button("AI assistant…").clicked() {
                     ui.close();
@@ -1208,6 +1231,16 @@ impl TrantorApp {
             egui::FontId::proportional(18.0),
             white,
         );
+        if c == FileCategory::Code && !self.state.languages.is_empty() {
+            let line = languages_line(&self.state.languages, 2);
+            let galley = p.layout(
+                line,
+                egui::FontId::proportional(12.5),
+                white.gamma_multiply(0.92),
+                size.x - 32.0,
+            );
+            p.galley(rect.left_top() + Vec2::new(16.0, 40.0), galley, white);
+        }
         p.text(
             rect.left_bottom() + Vec2::new(16.0, -14.0),
             egui::Align2::LEFT_BOTTOM,
@@ -1900,6 +1933,33 @@ impl TrantorApp {
                 });
         }
         self.exact_count(ui, item);
+        if let Some((id, Some((what, by_model)))) = &self.state.detected
+            && *id == item.file_id
+        {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match &item.extension {
+                    Some(ext) => format!(
+                        "Its name says .{ext}, but its content shows it is {what}{}, \
+                         so it is listed with that type.",
+                        if *by_model {
+                            " (found by the file-type model)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => format!(
+                        "Its content shows it is {what}{}.",
+                        if *by_model {
+                            " (found by the file-type model)"
+                        } else {
+                            ""
+                        }
+                    ),
+                })
+                .color(category_color(FileCategory::Programs)),
+            );
+        }
         self.preview_facts(ui, item);
         let copies: Vec<ListItem> = self.state.other_copies().into_iter().cloned().collect();
         if !copies.is_empty() {
@@ -2533,12 +2593,95 @@ impl TrantorApp {
                         self.semantic_settings(ui);
                         ui.add_space(12.0);
                         ui.separator();
+                        self.file_type_settings(ui);
+                        ui.add_space(12.0);
+                        ui.separator();
                         self.ai_settings(ui);
                     });
             });
         if !open {
             self.state.settings_open = false;
             self.state.cancel_ai_edit();
+        }
+    }
+
+    fn file_type_settings(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(460.0);
+        if std::mem::take(&mut self.show_file_types) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        ui.heading("File types");
+        let ft = self.state.filetypes.clone();
+        ui.label(
+            "Trantor groups files by their extension, and also checks the first bytes of \
+             every file, so a renamed program still counts as a program and a video named \
+             .ts is not taken for TypeScript code.",
+        );
+        ui.add_space(4.0);
+        let recognised = ft.by_signature + ft.by_magika;
+        let mut line = format!(
+            "{} files checked, {} still to check. {} placed by their content",
+            with_thousands(ft.checked),
+            with_thousands(ft.pending),
+            with_thousands(recognised)
+        );
+        if ft.by_magika > 0 {
+            line.push_str(&format!(" ({} by the model)", with_thousands(ft.by_magika)));
+        }
+        line.push('.');
+        ui.label(RichText::new(line).weak());
+        ui.add_space(6.0);
+        ui.label(RichText::new("Optional: file-type model (Magika)").strong());
+        let size = human_size(ft.download_bytes);
+        match ft.magika {
+            MagikaState::Unavailable => {
+                ui.label("The file-type model is not included in this build of Trantor.");
+            }
+            MagikaState::NotInstalled => {
+                ui.label(format!(
+                    "Google's free Magika model ({size}) recognises over 200 file types, \
+                     including the language of code, from a file's content. Trantor uses it \
+                     only for files whose name says nothing useful (no extension, or one it \
+                     does not know). It runs on this computer; no file leaves it. It is not \
+                     downloaded unless you press Download."
+                ));
+                if ui.button(format!("Download ({size})")).clicked() {
+                    self.state.download_type_model();
+                }
+            }
+            MagikaState::Downloading { done, total } => {
+                let frac = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.label("Downloading the file-type model…");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(download_progress(done, total))
+                            .desired_width(300.0),
+                    );
+                    if ui.button("Cancel").clicked() {
+                        self.state.cancel_type_download();
+                    }
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
+            MagikaState::Ready => {
+                ui.label(
+                    RichText::new(
+                        "Installed. Files whose name says nothing useful are checked with it.",
+                    )
+                    .color(Color32::from_rgb(0x16, 0xA3, 0x4A)),
+                );
+            }
+            MagikaState::Failed(e) => {
+                ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
+                if ui.button("Try again").clicked() {
+                    self.state.download_type_model();
+                }
+            }
         }
     }
 

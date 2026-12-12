@@ -308,6 +308,7 @@ impl Store {
                 let name: String = row.get(FILE_COLUMN_COUNT).map_err(to_err)?;
                 let excerpt: String = row.get(FILE_COLUMN_COUNT + 1).map_err(to_err)?;
                 out.push(SearchHit {
+                    detected_type: file.detected_type.clone(),
                     file_id: file.id,
                     root_id: file.root_id,
                     path: file.path,

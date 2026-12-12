@@ -96,6 +96,10 @@ pub enum MatchKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub file_id: FileId,
+    /// The type the file's content showed ("exe"), when it differs from
+    /// its extension; see [`crate::FileRecord::detected_type`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_type: Option<String>,
     pub root_id: RootId,
     pub path: PathBuf,
     pub display_path: String,

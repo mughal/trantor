@@ -82,6 +82,7 @@ mod tests {
 
     fn hit(id: i64, kind: MatchKind) -> SearchHit {
         SearchHit {
+            detected_type: None,
             file_id: FileId(id),
             root_id: RootId(1),
             path: PathBuf::from(format!("/f{id}")),

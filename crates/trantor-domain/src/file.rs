@@ -92,6 +92,11 @@ pub struct FileRecord {
     pub content_hash: HashState,
     /// Root scan generation in which this file was last seen.
     pub last_seen_generation: u64,
+    /// The type the file's content showed, as an extension-like key
+    /// ("exe" for a renamed program), when it differs from `extension`.
+    /// Optional and additive: older contract fixtures omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_type: Option<String>,
 }
 
 /// What the enumerator knows about a file before it is persisted. The
@@ -147,6 +152,12 @@ impl DiscoveredFile {
 }
 
 impl FileRecord {
+    /// What the file is grouped by: its detected type, else its extension.
+    #[must_use]
+    pub fn type_key(&self) -> Option<&str> {
+        self.detected_type.as_deref().or(self.extension.as_deref())
+    }
+
     /// File name component of `display_path`.
     #[must_use]
     pub fn file_name(&self) -> &str {

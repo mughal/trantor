@@ -22,6 +22,17 @@ below `0.1.0` carry no compatibility promise.
   a send button. Right-clicking a file offers Open (with the
   app for its type), Open with… (Windows), Show in Explorer, Open
   containing folder and Copy path.
+- Code and Programs file groups next to Docs, Sheets, PDFs, Images and
+  Videos, on the dashboard, in the side bar and in search results. Code is
+  split by language ("5 TypeScript, 4 Java, 1 Python"). Every file's first
+  bytes are checked, so renamed programs, `#!` scripts without extension
+  and MPEG videos named `.ts` land in the right group; the preview says when
+  a file's content and name disagree. Storage migration 0007 adds the
+  detected type (`files.kind`), cleared when a file changes.
+- Optional Magika file-type model (Google, Apache-2.0, about 3 MB) in
+  Settings > File types (also Index > File types…), downloaded only when
+  you press Download, pinned and checked by SHA-256, run with tract. It
+  identifies files without a useful extension from their content.
 - The status bar shows the AI service at a glance: "AI: Ollama · llama3.2 ·
   1,234 summaries" (provider named from the address: OpenAI, Azure OpenAI,
   Ollama, LM Studio and others, else the host), or "AI: not set up".

@@ -80,6 +80,8 @@ pub struct SectionSummary {
     pub unavailable: Option<String>,
     /// The best [`TOP_FILES`] files, best first.
     pub top: Vec<TopFile>,
+    /// Code files per language, most first.
+    pub languages: Vec<(String, u64)>,
 }
 
 impl SectionSummary {
@@ -122,12 +124,24 @@ pub fn request_for(query: &str, roots: &[RootId]) -> SearchRequest {
 }
 
 fn category_of(h: &SearchHit) -> FileCategory {
-    let ext = h
-        .file_name
+    FileCategory::of_extension(ext_of(h).as_deref())
+}
+
+fn ext_of(h: &SearchHit) -> Option<String> {
+    if let Some(t) = &h.detected_type {
+        return Some(t.clone());
+    }
+    h.file_name
         .rsplit_once('.')
         .filter(|(stem, _)| !stem.is_empty())
-        .map(|(_, e)| e.to_lowercase());
-    FileCategory::of_extension(ext.as_deref())
+        .map(|(_, e)| e.to_lowercase())
+}
+
+/// Code files of one page per language, most first.
+#[must_use]
+pub fn hit_languages(hits: &[SearchHit]) -> Vec<(String, u64)> {
+    let rows: Vec<(Option<String>, u64)> = hits.iter().map(|h| (ext_of(h), 1)).collect();
+    crate::browse::language_counts(&rows)
 }
 
 /// Count hits of one page per type.
@@ -171,6 +185,7 @@ pub fn from_combined(
             SectionSummary {
                 section: s,
                 counts: count_hits(&hits),
+                languages: hit_languages(&hits),
                 capped,
                 unavailable: if s == SearchSection::Meaning {
                     meaning_unavailable.clone()

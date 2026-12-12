@@ -5,6 +5,7 @@
 //! files of online roots, never excluded, missing or offline ones.
 
 use crate::files::{FILE_COLUMNS, row_to_file};
+use crate::kinds::TYPE_KEY_SQL;
 use crate::store::Store;
 use crate::to_err;
 use rusqlite::types::Value;
@@ -45,13 +46,16 @@ pub(crate) fn where_clause(filter: &ListFilter) -> (String, Vec<Value>) {
         if exts.is_empty() {
             conds.push("0".into());
         } else {
-            conds.push(format!("f.ext IN ({})", vec!["?"; exts.len()].join(", ")));
+            conds.push(format!(
+                "{TYPE_KEY_SQL} IN ({})",
+                vec!["?"; exts.len()].join(", ")
+            ));
             params.extend(exts.iter().map(|e| Value::Text(e.to_lowercase())));
         }
     }
     if !filter.exclude_extensions.is_empty() {
         conds.push(format!(
-            "(f.ext IS NULL OR f.ext NOT IN ({}))",
+            "({TYPE_KEY_SQL} IS NULL OR {TYPE_KEY_SQL} NOT IN ({}))",
             vec!["?"; filter.exclude_extensions.len()].join(", ")
         ));
         params.extend(
@@ -79,8 +83,9 @@ impl Store {
         self.read(|conn| {
             let mut stmt = conn
                 .prepare_cached(&format!(
-                    "SELECT f.ext, COUNT(*) AS n FROM files f JOIN roots r ON r.id = f.root_id \
-                     WHERE {where_sql} GROUP BY f.ext ORDER BY n DESC, f.ext"
+                    "SELECT {TYPE_KEY_SQL} AS t, COUNT(*) AS n FROM files f \
+                     JOIN roots r ON r.id = f.root_id \
+                     WHERE {where_sql} GROUP BY t ORDER BY n DESC, t"
                 ))
                 .map_err(to_err)?;
             let rows = stmt

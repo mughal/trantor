@@ -20,6 +20,7 @@
 use crate::clock::timestamp_to_ns;
 use crate::codec::u64_col;
 use crate::files::{FILE_COLUMN_COUNT, FILE_COLUMNS, row_to_file};
+use crate::kinds::TYPE_KEY_SQL;
 use crate::paths::normalize_key;
 use crate::store::Store;
 use crate::to_err;
@@ -68,7 +69,7 @@ pub(crate) fn build(request: &SearchRequest) -> TrantorResult<Query> {
     }
     if !f.extensions.is_empty() {
         let marks = vec!["?"; f.extensions.len()].join(", ");
-        conds.push(format!("f.ext IN ({marks})"));
+        conds.push(format!("{TYPE_KEY_SQL} IN ({marks})"));
         params.extend(
             f.extensions
                 .iter()
@@ -248,6 +249,7 @@ impl SearchRepository for Store {
                     _ => (MatchKind::Path, 0.4),
                 };
                 hits.push(SearchHit {
+                    detected_type: file.detected_type.clone(),
                     file_id: file.id,
                     root_id: file.root_id,
                     path: file.path,
@@ -382,8 +384,9 @@ fn exclude_extensions_into(q: &mut Query, exclude: &[String]) {
         return;
     }
     let marks = vec!["?"; exclude.len()].join(", ");
-    q.filter_sql
-        .push_str(&format!(" AND (f.ext IS NULL OR f.ext NOT IN ({marks}))"));
+    q.filter_sql.push_str(&format!(
+        " AND ({TYPE_KEY_SQL} IS NULL OR {TYPE_KEY_SQL} NOT IN ({marks}))"
+    ));
     q.filter_params
         .extend(exclude.iter().map(|e| Value::Text(e.to_lowercase())));
 }
@@ -441,6 +444,7 @@ impl Store {
                     _ => (MatchKind::Path, 0.4),
                 };
                 hits.push(SearchHit {
+                    detected_type: file.detected_type.clone(),
                     file_id: file.id,
                     root_id: file.root_id,
                     path: file.path,
@@ -496,8 +500,8 @@ impl Store {
         self.read(|conn| {
             let mut stmt = conn
                 .prepare_cached(&format!(
-                    "WITH {cte} SELECT f.ext, COUNT(*) FROM hits h JOIN files f ON f.id = h.fid \
-                     GROUP BY f.ext ORDER BY f.ext"
+                    "WITH {cte} SELECT {TYPE_KEY_SQL} AS t, COUNT(*) FROM hits h \
+                     JOIN files f ON f.id = h.fid GROUP BY t ORDER BY t"
                 ))
                 .map_err(to_err)?;
             let rows = stmt
