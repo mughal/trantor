@@ -13,6 +13,10 @@ mod ui;
 fn main() -> std::process::ExitCode {
     // Read the local UTC offset before any other thread starts.
     let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    // Remove the exe an update left behind (`trantor.exe.old`).
+    if let Ok(exe) = std::env::current_exe() {
+        trantor_desktop::update::clean_after_update(&exe);
+    }
     let app = trantor_app::LocalApp::open_default().map_err(|e| e.to_string());
     match ui::run(app, offset) {
         Ok(()) => std::process::ExitCode::SUCCESS,

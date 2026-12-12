@@ -27,6 +27,7 @@ use trantor_app::{
 use trantor_desktop::state::{
     ChatTurn, DesktopState, ListItem, SettingsTab, View, download_progress, with_thousands,
 };
+use trantor_desktop::update::{self, UpdateConfig, UpdateState, Updater};
 use trantor_domain::{FileId, FileState, MatchKind, RootState, Timestamp};
 
 const REFRESH_EVERY: Duration = Duration::from_millis(1500);
@@ -667,6 +668,8 @@ struct TrantorApp {
     fitted: bool,
     frames: u32,
     about_open: bool,
+    /// "Check for updates" in About (runs only when pressed).
+    updater: Updater,
     /// Facts for the file shown in the preview pane.
     facts: Option<(FileId, FileFacts)>,
     facts_pending: Option<(FileId, mpsc::Receiver<FileFacts>)>,
@@ -686,6 +689,7 @@ impl TrantorApp {
             fitted: false,
             frames: 0,
             about_open: false,
+            updater: Updater::default(),
             facts: None,
             facts_pending: None,
             composer_focused: false,
@@ -2506,14 +2510,35 @@ impl TrantorApp {
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.about_open;
-        egui::Window::new("About Trantor")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        if !self.about_open {
+            return;
+        }
+        let visuals = ctx.global_style().visuals.clone();
+        let frame = egui::Frame::new()
+            .fill(visuals.window_fill)
+            .stroke(visuals.window_stroke)
+            .corner_radius(visuals.window_corner_radius)
+            .shadow(visuals.window_shadow)
+            .inner_margin(egui::Margin::same(18));
+        let mut close = false;
+        let resp = egui::Modal::new(egui::Id::unique("trantor_about"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(150))
             .show(ctx, |ui| {
-                ui.heading(format!("Trantor {}", env!("CARGO_PKG_VERSION")));
+                ui.set_width(460.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Trantor {}", env!("CARGO_PKG_VERSION")))
+                            .size(20.0)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").on_hover_text("Close (Esc)").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
                 ui.label("Find what you know is somewhere on your computer.");
                 ui.label("Everything stays on this PC: indexing and search run locally.");
                 ui.label(
@@ -2523,8 +2548,131 @@ impl TrantorApp {
                     ))
                     .weak(),
                 );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.update_section(ui);
             });
-        self.about_open = open;
+        if (close || resp.should_close()) && !self.updater.is_busy() {
+            self.about_open = false;
+            self.updater.dismiss();
+        }
+    }
+
+    /// "Check for updates" and what follows. Nothing is fetched until the
+    /// button is pressed, and nothing is downloaded until the user confirms.
+    fn update_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Updates").strong());
+        match self.updater.state() {
+            UpdateState::Idle => {
+                ui.label(
+                    RichText::new(
+                        "Trantor never checks by itself. Press the button to ask \
+                         utils.hrvertica.com for the newest version number.",
+                    )
+                    .weak(),
+                );
+                if ui.button("Check for updates").clicked() {
+                    match UpdateConfig::for_this_exe() {
+                        Ok(c) => self.updater.check(c),
+                        Err(e) => self.state.error = Some(e),
+                    }
+                }
+            }
+            UpdateState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking for updates…");
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
+            UpdateState::UpToDate { latest } => {
+                ui.label(
+                    RichText::new(format!(
+                        "You have the newest version (latest release: {latest})."
+                    ))
+                    .color(Color32::from_rgb(0x22, 0xC5, 0x5E)),
+                );
+                if ui.button("Check again").clicked() {
+                    self.updater.dismiss();
+                }
+            }
+            UpdateState::Available(m) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Trantor {} is available{}. You have {}.",
+                        m.version,
+                        m.date
+                            .as_deref()
+                            .map(|d| format!(" (released {d})"))
+                            .unwrap_or_default(),
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Update and restart downloads trantor.exe ({}) from GitHub, \
+                         checks its SHA-256, puts it in place of this one and \
+                         restarts. Your index, settings and models stay as they are.",
+                        human_size(m.size)
+                    ))
+                    .weak(),
+                );
+                if let Some(notes) = &m.notes {
+                    ui.hyperlink_to("What's new in this release", notes);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Update and restart").strong())
+                        .clicked()
+                    {
+                        match UpdateConfig::for_this_exe() {
+                            Ok(c) => self.updater.install(c),
+                            Err(e) => self.state.error = Some(e),
+                        }
+                    }
+                    if ui.button("Not now").clicked() {
+                        self.updater.dismiss();
+                    }
+                });
+            }
+            UpdateState::Downloading { done, total } => {
+                let frac = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.label("Downloading the update…");
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(download_progress(done, total))
+                        .desired_width(400.0),
+                );
+                if ui.button("Cancel").clicked() {
+                    self.updater.cancel();
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
+            UpdateState::Installed { version, exe } => {
+                ui.label(format!("Trantor {version} is installed. Restarting…"));
+                match update::restart(&exe) {
+                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => self.state.error = Some(e),
+                }
+                self.updater.dismiss();
+            }
+            UpdateState::Failed(e) => {
+                ui.label(
+                    RichText::new(format!("The update did not go through: {e}."))
+                        .color(ui.visuals().error_fg_color),
+                );
+                if ui.button("Try again").clicked() {
+                    self.updater.dismiss();
+                }
+            }
+        }
     }
 
     // ---- semantic search ------------------------------------------------

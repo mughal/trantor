@@ -121,6 +121,11 @@ SHA-256). It is never bundled or downloaded by itself; once you press
 Download, files whose name says nothing useful (no extension, or one Trantor
 does not group) are identified from their content, offline.
 
+Updates are on request only: Help > About Trantor > "Check for updates" asks
+`https://utils.hrvertica.com/latest/trantor.json` for the newest version and,
+after you confirm, replaces `trantor.exe` with the release's exe once its
+SHA-256 matches (ADR-0012). Nothing is checked or downloaded otherwise.
+
 The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
 (override with `TRANTOR_DATA_DIR`). Models, settings and the index all live in
 that data folder, so a new version picks them up as they are and upgrades the

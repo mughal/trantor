@@ -4759,10 +4759,14 @@ dependencies = [
  "image",
  "raw-window-handle",
  "rfd",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "time",
  "trantor-app",
  "trantor-domain",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 

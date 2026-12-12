@@ -4,3 +4,4 @@
 //! and reused by UI smoke tests.
 
 pub mod state;
+pub mod update;

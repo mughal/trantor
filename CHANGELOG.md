@@ -33,6 +33,13 @@ below `0.1.0` carry no compatibility promise.
   Settings > File types (also Index > File types…), downloaded only when
   you press Download, pinned and checked by SHA-256, run with tract. It
   identifies files without a useful extension from their content.
+- Updates on request: Help > About Trantor has "Check for updates". Trantor
+  never checks by itself; the button asks utils.hrvertica.com for the newest
+  version, and only after you press "Update and restart" does it download
+  `trantor.exe` from this repository's GitHub releases, check its size and
+  SHA-256, swap it in (the old exe is kept as `trantor.exe.old` until the
+  next start) and restart. The index, settings and models stay as they are
+  (ADR-0012).
 - The status bar shows the AI service at a glance: "AI: Ollama · llama3.2 ·
   1,234 summaries" (provider named from the address: OpenAI, Azure OpenAI,
   Ollama, LM Studio and others, else the host), or "AI: not set up".
