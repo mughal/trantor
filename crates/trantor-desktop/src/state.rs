@@ -15,6 +15,31 @@ use trantor_domain::{
     Timestamp,
 };
 
+/// Tabs of the Settings window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    /// Indexing: folders, pause, rescan.
+    #[default]
+    General,
+    Meaning,
+    FileTypes,
+    Ai,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [Self::General, Self::Meaning, Self::FileTypes, Self::Ai];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "Indexing",
+            Self::Meaning => "Search by meaning",
+            Self::FileTypes => "File types",
+            Self::Ai => "AI assistant",
+        }
+    }
+}
+
 /// "1,234,567".
 #[must_use]
 pub fn with_thousands(n: u64) -> String {
@@ -319,6 +344,8 @@ pub struct DesktopState<A: AppCommands> {
     pub model_ready_note: bool,
     /// The settings window is open.
     pub settings_open: bool,
+    /// Tab shown in Settings.
+    pub settings_tab: SettingsTab,
     /// Text box for the user's own model folder.
     pub model_folder_input: String,
     /// AI service settings, summary progress and the last answer.
@@ -394,6 +421,7 @@ impl<A: AppCommands> DesktopState<A> {
             awaiting_model: false,
             model_ready_note: false,
             settings_open: false,
+            settings_tab: SettingsTab::default(),
             model_folder_input: String::new(),
             ai: AiStatus::default(),
             ai_input: AiConfig::default(),
@@ -488,6 +516,12 @@ impl<A: AppCommands> DesktopState<A> {
     pub fn close_offer(&mut self) {
         self.offer_open = false;
         self.model_ready_note = false;
+    }
+
+    /// Open Settings on one tab.
+    pub fn open_settings_at(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.open_settings();
     }
 
     pub fn open_settings(&mut self) {
@@ -1761,6 +1795,22 @@ mod tests {
             self.status.lock().expect("lock").paused = p;
             Ok(())
         }
+    }
+
+    #[test]
+    fn settings_open_on_the_asked_tab() {
+        let mut s = DesktopState::with_suggestions(MockApp::with_sample_data(), Vec::new());
+        assert_eq!(s.settings_tab, SettingsTab::General);
+        s.open_settings_at(SettingsTab::FileTypes);
+        assert!(s.settings_open);
+        assert_eq!(s.settings_tab, SettingsTab::FileTypes);
+        s.settings_open = false;
+        s.open_settings();
+        assert_eq!(
+            s.settings_tab,
+            SettingsTab::FileTypes,
+            "reopens where it was"
+        );
     }
 
     #[test]

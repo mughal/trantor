@@ -43,6 +43,14 @@ below `0.1.0` carry no compatibility promise.
   name and text matches separately (a file can be in both).
 
 ### Changed
+- Settings is a centred dialog with tabs (Indexing, Search by meaning, File
+  types, AI assistant) instead of one long scrolling page; the rest of the
+  window dims behind it, and Esc, a click outside or Close shuts it. Menu
+  items and status-bar badges open the matching tab. A new Indexing tab
+  shows status, folders and files with Indexed folders, Rescan and Pause.
+- A clearer look: visible borders between panels, around dialogs and
+  around the window, a lighter content area than the side panels, rounder
+  controls and a bit more spacing.
 - A pause of indexing is remembered: Trantor opens paused, says so in a
   banner and the status bar, and offers Resume. Search, including search by
   meaning, keeps working on what is already indexed while paused.

@@ -25,7 +25,7 @@ use trantor_app::{
     semantic_copy,
 };
 use trantor_desktop::state::{
-    ChatTurn, DesktopState, ListItem, View, download_progress, with_thousands,
+    ChatTurn, DesktopState, ListItem, SettingsTab, View, download_progress, with_thousands,
 };
 use trantor_domain::{FileId, FileState, MatchKind, RootState, Timestamp};
 
@@ -50,6 +50,7 @@ pub fn run(app: Result<LocalApp, String>, offset: time::UtcOffset) -> eframe::Re
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            apply_style(&cc.egui_ctx);
             Ok(match app {
                 Ok(app) => Box::new(TrantorApp::new(app, offset)) as Box<dyn eframe::App>,
                 Err(e) => Box::new(StartupError(e)),
@@ -82,6 +83,73 @@ pub fn category_color(c: FileCategory) -> Color32 {
         FileCategory::Programs => Color32::from_rgb(0xDB, 0x27, 0x77),
         FileCategory::Others => Color32::from_rgb(0x12, 0xA5, 0x94),
     }
+}
+
+/// Background of the main content area: a step lighter than the side
+/// panels, so the layout reads at a glance.
+const CONTENT_FILL: Color32 = Color32::from_rgb(0x21, 0x24, 0x29);
+
+/// A framed group inside Settings.
+fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// Trantor's look: a dark theme with visible borders between panels and
+/// around windows, rounder controls and a little more room.
+pub fn apply_style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    let border = Color32::from_rgb(0x3A, 0x3F, 0x47);
+    v.panel_fill = Color32::from_rgb(0x1B, 0x1D, 0x21);
+    v.window_fill = Color32::from_rgb(0x23, 0x26, 0x2B);
+    v.extreme_bg_color = Color32::from_rgb(0x14, 0x16, 0x19);
+    v.faint_bg_color = Color32::from_rgb(0x26, 0x29, 0x2F);
+    v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x4B, 0x52, 0x5C));
+    v.window_corner_radius = CornerRadius::same(10);
+    v.window_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_black_alpha(150),
+    };
+    v.popup_shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_black_alpha(120),
+    };
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
+    v.widgets.noninteractive.bg_fill = v.panel_fill;
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = CornerRadius::same(6);
+    }
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2B, 0x2F, 0x36);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x34, 0x39, 0x41);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x5B, 0x63, 0x6E));
+    v.selection.bg_fill = Color32::from_rgb(0x25, 0x63, 0xEB);
+    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0xBF, 0xD5, 0xFF));
+    v.hyperlink_color = Color32::from_rgb(0x60, 0xA5, 0xFA);
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        s.spacing.button_padding = Vec2::new(10.0, 4.0);
+        s.spacing.window_margin = egui::Margin::same(14);
+        s.spacing.menu_margin = egui::Margin::same(6);
+    });
 }
 
 /// A small colored rounded square with the category's initial (the bundled
@@ -594,8 +662,6 @@ struct TrantorApp {
     facts_pending: Option<(FileId, mpsc::Receiver<FileFacts>)>,
     /// The search composer had keyboard focus last frame (for its outline).
     composer_focused: bool,
-    /// Scroll Settings to the file-type section once (Index > File types).
-    show_file_types: bool,
 }
 
 impl TrantorApp {
@@ -613,7 +679,6 @@ impl TrantorApp {
             facts: None,
             facts_pending: None,
             composer_focused: false,
-            show_file_types: false,
         }
     }
 
@@ -793,18 +858,15 @@ impl TrantorApp {
                     self.state.toggle_pause();
                 }
                 ui.separator();
-                if ui.button("Search by meaning…").clicked() {
-                    ui.close();
-                    self.state.open_settings();
-                }
-                if ui.button("File types…").clicked() {
-                    ui.close();
-                    self.state.open_settings();
-                    self.show_file_types = true;
-                }
-                if ui.button("AI assistant…").clicked() {
-                    ui.close();
-                    self.state.open_settings();
+                for (label, tab) in [
+                    ("Search by meaning…", SettingsTab::Meaning),
+                    ("File types…", SettingsTab::FileTypes),
+                    ("AI assistant…", SettingsTab::Ai),
+                ] {
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        self.state.open_settings_at(tab);
+                    }
                 }
             });
             ui.menu_button("Help", |ui| {
@@ -1647,7 +1709,7 @@ impl TrantorApp {
                 let ctx = ui.ctx().clone();
                 self.file_action(&ctx, &item, a);
             }
-            Some((_, ReplyClick::Settings)) => self.state.open_settings(),
+            Some((_, ReplyClick::Settings)) => self.state.open_settings_at(SettingsTab::Meaning),
             None => {}
         }
     }
@@ -2577,61 +2639,218 @@ impl TrantorApp {
         if !self.state.settings_open {
             return;
         }
-        let mut open = true;
-        let max_h = ctx.content_rect().height() - 80.0;
-        egui::Window::new("Settings")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .default_width(520.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        let screen = ctx.content_rect();
+        let size = Vec2::new(
+            680.0_f32.min(screen.width() - 60.0),
+            540.0_f32.min(screen.height() - 80.0),
+        );
+        let visuals = ctx.global_style().visuals.clone();
+        let frame = egui::Frame::new()
+            .fill(visuals.window_fill)
+            .stroke(visuals.window_stroke)
+            .corner_radius(visuals.window_corner_radius)
+            .shadow(visuals.window_shadow)
+            .inner_margin(egui::Margin::same(18));
+        let mut close = false;
+        let resp = egui::Modal::new(egui::Id::unique("trantor_settings"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(150))
             .show(ctx, |ui| {
+                ui.set_width(size.x);
+                ui.set_height(size.y);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Settings").size(20.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Close").size(13.0)))
+                            .on_hover_text("Close (Esc)")
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                self.settings_tabs(ui);
+                ui.add_space(12.0);
                 egui::ScrollArea::vertical()
-                    .max_height(max_h.max(200.0))
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(520.0);
-                        self.semantic_settings(ui);
-                        ui.add_space(12.0);
-                        ui.separator();
-                        self.file_type_settings(ui);
-                        ui.add_space(12.0);
-                        ui.separator();
-                        self.ai_settings(ui);
+                        ui.set_max_width(size.x - 16.0);
+                        match self.state.settings_tab {
+                            SettingsTab::General => self.general_settings(ui),
+                            SettingsTab::Meaning => self.semantic_settings(ui),
+                            SettingsTab::FileTypes => self.file_type_settings(ui),
+                            SettingsTab::Ai => self.ai_settings(ui),
+                        }
                     });
             });
-        if !open {
+        if close || resp.should_close() {
             self.state.settings_open = false;
             self.state.cancel_ai_edit();
         }
     }
 
-    fn file_type_settings(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(460.0);
-        if std::mem::take(&mut self.show_file_types) {
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
+    /// The tab strip of Settings: one tab per area, the open one
+    /// underlined in the accent color.
+    fn settings_tabs(&mut self, ui: &mut egui::Ui) {
+        let accent = ui.visuals().selection.bg_fill;
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        let (strip, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        ui.painter()
+            .line_segment([strip.left_bottom(), strip.right_bottom()], line);
+        let mut x = strip.left();
+        for tab in SettingsTab::ALL {
+            let selected = self.state.settings_tab == tab;
+            let font = egui::FontId::proportional(14.5);
+            let color = if selected {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(tab.label().to_owned(), font, color);
+            let w = galley.size().x + 28.0;
+            let rect = egui::Rect::from_min_size(egui::pos2(x, strip.top()), Vec2::new(w, 34.0));
+            let resp = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("settings_tab", tab.label())),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() && !selected {
+                ui.painter().rect_filled(
+                    rect.shrink2(Vec2::new(2.0, 3.0)),
+                    CornerRadius::same(6),
+                    ui.visuals().widgets.hovered.weak_bg_fill,
+                );
+            }
+            ui.painter().galley(
+                egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0),
+                galley,
+                color,
+            );
+            if selected {
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 6.0, rect.bottom() - 3.0),
+                    egui::pos2(rect.right() - 6.0, rect.bottom()),
+                );
+                ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
+            }
+            if resp.clicked() {
+                self.state.settings_tab = tab;
+            }
+            x += w + 2.0;
         }
+    }
+
+    /// Settings > Indexing: what is indexed and how indexing runs.
+    fn general_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Indexing");
+        ui.label(
+            RichText::new(
+                "Trantor keeps an index of the folders you choose, on this computer only, \
+                 and updates it in the background.",
+            )
+            .weak(),
+        );
+        ui.add_space(10.0);
+        let paused = self.state.is_paused();
+        settings_card(ui, |ui| {
+            egui::Grid::new("indexing_grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Status").weak());
+                    ui.label(self.state.status_text());
+                    ui.end_row();
+                    ui.label(RichText::new("Folders").weak());
+                    ui.label(format!(
+                        "{} folder{}",
+                        self.state.roots.len(),
+                        if self.state.roots.len() == 1 { "" } else { "s" }
+                    ));
+                    ui.end_row();
+                    ui.label(RichText::new("Files").weak());
+                    ui.label(format!(
+                        "{} seen",
+                        with_thousands(self.state.health.files_known)
+                    ));
+                    ui.end_row();
+                    ui.label(RichText::new("Version").weak());
+                    ui.label(format!("Trantor {}", env!("CARGO_PKG_VERSION")));
+                    ui.end_row();
+                });
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Indexed folders…").clicked() {
+                self.state.settings_open = false;
+                self.state.open_folders();
+            }
+            if ui.button("Rescan all folders").clicked() {
+                self.state.rescan_all();
+            }
+            if ui
+                .button(if paused {
+                    "Resume indexing"
+                } else {
+                    "Pause indexing"
+                })
+                .on_hover_text("A pause is remembered, even after a restart, until you resume")
+                .clicked()
+            {
+                self.state.toggle_pause();
+            }
+        });
+    }
+
+    fn file_type_settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("File types");
         let ft = self.state.filetypes.clone();
         ui.label(
-            "Trantor groups files by their extension, and also checks the first bytes of \
-             every file, so a renamed program still counts as a program and a video named \
-             .ts is not taken for TypeScript code.",
+            RichText::new(
+                "Trantor groups files by their extension, and also checks the first bytes of \
+                 every file, so a renamed program still counts as a program and a video named \
+                 .ts is not taken for TypeScript code.",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
+        settings_card(ui, |ui| {
+            egui::Grid::new("filetype_grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Checked").weak());
+                    ui.label(format!("{} files", with_thousands(ft.checked)));
+                    ui.end_row();
+                    ui.label(RichText::new("Still to check").weak());
+                    ui.label(with_thousands(ft.pending));
+                    ui.end_row();
+                    ui.label(RichText::new("Placed by content").weak());
+                    ui.label(if ft.by_magika > 0 {
+                        format!(
+                            "{} ({} by the model)",
+                            with_thousands(ft.by_signature + ft.by_magika),
+                            with_thousands(ft.by_magika)
+                        )
+                    } else {
+                        with_thousands(ft.by_signature)
+                    });
+                    ui.end_row();
+                });
+        });
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new("Optional: file-type model (Magika)")
+                .size(15.0)
+                .strong(),
         );
         ui.add_space(4.0);
-        let recognised = ft.by_signature + ft.by_magika;
-        let mut line = format!(
-            "{} files checked, {} still to check. {} placed by their content",
-            with_thousands(ft.checked),
-            with_thousands(ft.pending),
-            with_thousands(recognised)
-        );
-        if ft.by_magika > 0 {
-            line.push_str(&format!(" ({} by the model)", with_thousands(ft.by_magika)));
-        }
-        line.push('.');
-        ui.label(RichText::new(line).weak());
-        ui.add_space(6.0);
-        ui.label(RichText::new("Optional: file-type model (Magika)").strong());
         let size = human_size(ft.download_bytes);
         match ft.magika {
             MagikaState::Unavailable => {
@@ -2686,7 +2905,6 @@ impl TrantorApp {
     }
 
     fn semantic_settings(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(460.0);
         ui.heading("Semantic search");
         ui.label(RichText::new(semantic_copy::TITLE).weak());
         ui.add_space(6.0);
@@ -2695,44 +2913,46 @@ impl TrantorApp {
             ui.label("Search by meaning is not included in this build of Trantor.");
             return;
         }
-        egui::Grid::new("semantic_grid")
-            .num_columns(2)
-            .spacing([12.0, 4.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("Status").weak());
-                ui.label(match &st.state {
-                    SemanticState::Off => "Off (searching names and exact words only)",
-                    SemanticState::Downloading { .. } => "Downloading",
-                    SemanticState::Loading => "Getting ready",
-                    SemanticState::Ready => "On",
-                    SemanticState::Failed(_) => "Problem",
-                    SemanticState::Unavailable => "Not available",
-                });
-                ui.end_row();
-                if let Some(m) = &st.model_name {
-                    ui.label(RichText::new("Model").weak());
-                    ui.label(m);
-                    ui.end_row();
-                }
-                if let Some(e) = &st.engine {
-                    ui.label(RichText::new("Runs on").weak());
-                    ui.label(e);
-                    ui.end_row();
-                }
-                if st.state == SemanticState::Ready {
-                    ui.label(RichText::new("Text passages").weak());
-                    ui.label(if st.pending > 0 {
-                        format!(
-                            "{} understood, {} still to read",
-                            with_thousands(st.embedded),
-                            with_thousands(st.pending)
-                        )
-                    } else {
-                        format!("{} understood", with_thousands(st.embedded))
+        settings_card(ui, |ui| {
+            egui::Grid::new("semantic_grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Status").weak());
+                    ui.label(match &st.state {
+                        SemanticState::Off => "Off (searching names and exact words only)",
+                        SemanticState::Downloading { .. } => "Downloading",
+                        SemanticState::Loading => "Getting ready",
+                        SemanticState::Ready => "On",
+                        SemanticState::Failed(_) => "Problem",
+                        SemanticState::Unavailable => "Not available",
                     });
                     ui.end_row();
-                }
-            });
+                    if let Some(m) = &st.model_name {
+                        ui.label(RichText::new("Model").weak());
+                        ui.label(m);
+                        ui.end_row();
+                    }
+                    if let Some(e) = &st.engine {
+                        ui.label(RichText::new("Runs on").weak());
+                        ui.label(e);
+                        ui.end_row();
+                    }
+                    if st.state == SemanticState::Ready {
+                        ui.label(RichText::new("Text passages").weak());
+                        ui.label(if st.pending > 0 {
+                            format!(
+                                "{} understood, {} still to read",
+                                with_thousands(st.embedded),
+                                with_thousands(st.pending)
+                            )
+                        } else {
+                            format!("{} understood", with_thousands(st.embedded))
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
         ui.add_space(8.0);
         let busy = self.model_progress(ui, false);
         if !busy && st.state == SemanticState::Off {
@@ -3034,7 +3254,7 @@ impl TrantorApp {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.state.open_settings();
+                        self.state.open_settings_at(SettingsTab::Ai);
                     }
                     ui.separator();
                 }
@@ -3062,7 +3282,7 @@ impl TrantorApp {
                         ui.ctx().request_repaint_after(Duration::from_millis(500));
                     }
                     if clicked {
-                        self.state.open_settings();
+                        self.state.open_settings_at(SettingsTab::Meaning);
                     }
                 }
             });
@@ -3157,7 +3377,8 @@ impl eframe::App for TrantorApp {
                     egui::ScrollArea::vertical().show(ui, |ui| self.preview(ui, &item));
                 });
         }
-        egui::CentralPanel::default().show(ui, |ui| {
+        let central = egui::Frame::central_panel(&ctx.global_style()).fill(CONTENT_FILL);
+        egui::CentralPanel::default().frame(central).show(ui, |ui| {
             if let Some(err) = self.state.error.clone() {
                 ui.horizontal(|ui| {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Problem: {err}"));
@@ -3189,6 +3410,19 @@ impl eframe::App for TrantorApp {
         self.about_window(&ctx);
         self.offer_window(&ctx);
         self.settings_window(&ctx);
+        // A thin outline around the whole window, so its edge stays clear
+        // against a dark desktop or another dark window.
+        let edge = ctx.content_rect().shrink(0.5);
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("trantor_window_edge"),
+        ))
+        .rect_stroke(
+            edge,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, Color32::from_rgb(0x4B, 0x52, 0x5C)),
+            egui::StrokeKind::Inside,
+        );
         self.remove_dialog(&ctx);
     }
 }
