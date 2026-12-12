@@ -489,6 +489,9 @@ fn search_overview_splits_names_text_and_types() {
     );
     let text = o.section(SearchSection::Content).expect("text");
     assert_eq!(text.counts.docs, 2, "name match also listed under text");
+    assert_eq!(text.top.len(), 2, "best files shown on the card");
+    assert!(text.top.iter().all(|t| t.times == Some(1)));
+    assert!(names.top.iter().all(|t| t.times.is_none()));
     let meaning = o.section(SearchSection::Meaning).expect("meaning");
     assert!(meaning.unavailable.is_some(), "no model chosen");
     assert!(!o.index_incomplete);

@@ -14,7 +14,12 @@ below `0.1.0` carry no compatibility promise.
   and split by file type. Clicking a card opens a tab with those files and
   a preview pane; tabs stay open until closed. In an exact-words tab the
   preview says how many times the words occur in the selected file (as a
-  phrase and per word) and on which pages, slides or sheets. Right-clicking a file offers Open (with the
+  phrase and per word) and on which pages, slides or sheets.
+  The results show as three cards side by side, each with its total,
+  clickable type chips and its best four files (folder, the exact-match
+  count and text around it, or how close in meaning); "Show all" opens the
+  full list. The composer is a rounded search bar with a folder picker and
+  a send button. Right-clicking a file offers Open (with the
   app for its type), Open with… (Windows), Show in Explorer, Open
   containing folder and Copy path.
 - `AppCommands::search_overview` and `search_section`, backed by

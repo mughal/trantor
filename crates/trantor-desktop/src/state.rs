@@ -194,7 +194,7 @@ fn relative_to_root(path: &std::path::Path, root: RootId, roots: &[ScanRoot]) ->
 }
 
 /// One search in the search panel and what it found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatTurn {
     pub query: String,
     /// Folder searched (`None` = all folders), named for the reply.

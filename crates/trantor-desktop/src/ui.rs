@@ -226,48 +226,6 @@ fn question_bubble(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-/// One result card: a file type and how many files of it matched.
-fn result_card(ui: &mut egui::Ui, label: &str, n: u64, color: Color32) -> bool {
-    let size = Vec2::new(132.0, 66.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    p.rect_filled(
-        rect,
-        CornerRadius::same(10),
-        if hovered {
-            color
-        } else {
-            color.gamma_multiply(0.88)
-        },
-    );
-    p.text(
-        rect.left_top() + Vec2::new(12.0, 9.0),
-        egui::Align2::LEFT_TOP,
-        label,
-        egui::FontId::proportional(14.0),
-        Color32::WHITE,
-    );
-    p.text(
-        rect.left_bottom() + Vec2::new(12.0, -7.0),
-        egui::Align2::LEFT_BOTTOM,
-        with_thousands(n),
-        egui::FontId::proportional(26.0),
-        Color32::WHITE,
-    );
-    if hovered {
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(10),
-            Stroke::new(2.0, Color32::WHITE),
-            egui::StrokeKind::Inside,
-        );
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Open the {} {label} in a tab", with_thousands(n)))
-        .clicked()
-}
-
 /// Accent per result section.
 const fn section_color(s: SearchSection) -> Color32 {
     match s {
@@ -277,107 +235,342 @@ const fn section_color(s: SearchSection) -> Color32 {
     }
 }
 
-/// Trantor's answer to one search: a dashboard of sections and cards.
-/// Returns the card clicked. Sets `settings` when the user asked for the
-/// search-by-meaning settings.
-fn reply_block(
+/// What a click in a search reply asked for.
+enum ReplyClick {
+    /// Open a section (of one type, or all) in a tab.
+    Open(SearchSection, Option<FileCategory>),
+    /// Open a section in a tab with this file selected.
+    File(SearchSection, trantor_domain::FileId),
+    /// Right-click menu choice on a top file.
+    Menu(ListItem, FileAction),
+    /// The search-by-meaning settings.
+    Settings,
+}
+
+/// A small clickable chip: colored dot, label and count. One widget, so
+/// it wraps like a word.
+fn type_chip(ui: &mut egui::Ui, c: FileCategory, n: u64) -> bool {
+    let font = egui::FontId::proportional(12.5);
+    let text_color = ui.visuals().text_color();
+    let label = ui
+        .painter()
+        .layout_no_wrap(c.label().to_owned(), font.clone(), text_color);
+    let count =
+        ui.painter()
+            .layout_no_wrap(with_thousands(n), font, ui.visuals().strong_text_color());
+    let size = Vec2::new(
+        8.0 + 8.0 + 5.0 + label.size().x + 6.0 + count.size().x + 9.0,
+        label.size().y + 8.0,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let fill = if resp.hovered() {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        ui.visuals().widgets.inactive.weak_bg_fill
+    };
+    p.rect_filled(rect, CornerRadius::same(10), fill);
+    let mut x = rect.left() + 8.0;
+    p.circle_filled(egui::pos2(x + 4.0, rect.center().y), 4.0, category_color(c));
+    x += 8.0 + 5.0;
+    let y = rect.center().y - label.size().y / 2.0;
+    let lw = label.size().x;
+    p.galley(egui::pos2(x, y), label, text_color);
+    x += lw + 6.0;
+    p.galley(egui::pos2(x, y), count, text_color);
+    let clicked = resp.clicked();
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "Open the {} {} in a tab",
+            with_thousands(n),
+            c.label()
+        ));
+    clicked
+}
+
+/// A magnifying glass, drawn (the bundled fonts have no such symbol).
+fn search_icon(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+    let c = rect.center() + Vec2::new(-2.0, -2.0);
+    let stroke = Stroke::new(1.8, color);
+    ui.painter().circle_stroke(c, 5.5, stroke);
+    ui.painter()
+        .line_segment([c + Vec2::splat(4.0), c + Vec2::splat(8.5)], stroke);
+}
+
+/// A right-pointing arrow centred in `rect`, drawn.
+fn arrow_icon(p: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(2.2, color);
+    p.line_segment([c + Vec2::new(-6.0, 0.0), c + Vec2::new(6.0, 0.0)], stroke);
+    p.line_segment([c + Vec2::new(1.0, -5.0), c + Vec2::new(6.0, 0.0)], stroke);
+    p.line_segment([c + Vec2::new(1.0, 5.0), c + Vec2::new(6.0, 0.0)], stroke);
+}
+
+fn folder_of(display_path: &str) -> String {
+    display_path
+        .replace('\\', "/")
+        .rsplit_once('/')
+        .map_or_else(String::new, |(d, _)| d.to_owned())
+}
+
+fn ext_of_name(name: &str) -> Option<String> {
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, e)| e.to_lowercase())
+}
+
+/// One of a section's best files: badge, name, and a line on why it matched.
+fn top_file_row(
     ui: &mut egui::Ui,
-    turn_index: usize,
-    turn: &ChatTurn,
-    settings: &mut bool,
-) -> Option<(usize, SearchSection, Option<FileCategory>)> {
-    let mut open = None;
-    egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
-        .corner_radius(CornerRadius {
-            nw: 4,
-            ne: 14,
-            sw: 14,
-            se: 14,
-        })
-        .inner_margin(14.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width().min(860.0));
-            let o: &SearchOverview = match &turn.result {
-                Ok(o) => o,
-                Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("Search failed: {e}"));
-                    return;
-                }
-            };
-            ui.horizontal_wrapped(|ui| {
-                let names = o.section(SearchSection::Names).map_or(0, |x| x.total());
-                let text = o.section(SearchSection::Content).map_or(0, |x| x.total());
-                let close = o.section(SearchSection::Meaning).map_or(0, |x| x.total());
-                ui.label(
-                    RichText::new(if names + text + close == 0 {
-                        format!("Nothing found in {}.", turn.scope)
-                    } else {
-                        format!(
-                            "In {}: {} by name, {} with the exact words inside, {} close in meaning.",
-                            turn.scope,
-                            with_thousands(names),
-                            with_thousands(text),
-                            with_thousands(close)
-                        )
-                    })
-                    .strong(),
-                );
-                if o.index_incomplete {
-                    ui.label(RichText::new("(index still catching up, more may appear)").weak());
-                }
-            });
-            for sec in &o.sections {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let color = section_color(sec.section);
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 18.0), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(2), color);
-                    ui.label(RichText::new(sec.section.title()).strong().color(color));
-                    let n = sec.total();
-                    if sec.unavailable.is_none() {
-                        let mut t = format!(
-                            "{} file{}",
-                            with_thousands(n),
-                            if n == 1 { "" } else { "s" }
+    section: SearchSection,
+    top: &trantor_app::TopFile,
+    out: &mut Option<ReplyClick>,
+) {
+    let h = &top.hit;
+    let cat = FileCategory::of_extension(ext_of_name(&h.file_name).as_deref());
+    let color = section_color(section);
+    // A leading figure in the section's color ("3×", "83%"), then a weak
+    // detail line (folder or the text around the match).
+    let (lead, detail) = match section {
+        SearchSection::Names => {
+            let f = folder_of(&h.display_path);
+            (
+                None,
+                if f.is_empty() {
+                    "top folder".to_owned()
+                } else {
+                    f
+                },
+            )
+        }
+        SearchSection::Content => (
+            top.times.map(|n| format!("{}×", with_thousands(n))),
+            format!("“…{}…”", h.excerpt.clone().unwrap_or_default()),
+        ),
+        SearchSection::Meaning => (
+            Some(format!("{:.0}%", (h.score * 100.0).clamp(0.0, 100.0))),
+            "similar in meaning".to_owned(),
+        ),
+    };
+    ui.separator();
+    let resp = ui
+        .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+            ui.horizontal(|ui| {
+                badge(ui, cat, 18.0);
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&h.file_name).strong())
+                            .truncate()
+                            .selectable(false),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if let Some(l) = &lead {
+                            ui.add(
+                                egui::Label::new(RichText::new(l).size(11.5).strong().color(color))
+                                    .selectable(false),
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&detail)
+                                    .size(11.5)
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .truncate()
+                            .selectable(false),
                         );
-                        if sec.capped {
-                            t.push_str(" (best matches)");
-                        }
-                        ui.label(RichText::new(t).weak());
-                    }
-                    if n > 0 && FileCategory::ALL.iter().filter(|c| sec.counts.get(**c) > 0).count() > 1
-                        && ui.small_button("See all").clicked()
-                    {
-                        open = Some((turn_index, sec.section, None));
-                    }
-                });
-                if let Some(why) = &sec.unavailable {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(why).weak().italics());
-                        if sec.section == SearchSection::Meaning && ui.link("Settings…").clicked() {
-                            *settings = true;
-                        }
                     });
-                    continue;
-                }
-                if sec.total() == 0 {
-                    ui.label(RichText::new("No matches.").weak());
-                    continue;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-                    for c in FileCategory::ALL {
-                        let n = sec.counts.get(c);
-                        if n > 0 && result_card(ui, c.label(), n, category_color(c)) {
-                            open = Some((turn_index, sec.section, Some(c)));
-                        }
-                    }
                 });
+            })
+        })
+        .response;
+    if resp.clicked() {
+        *out = Some(ReplyClick::File(section, h.file_id));
+    }
+    if resp.double_clicked() {
+        *out = Some(ReplyClick::Menu(item_of(h), FileAction::Open));
+    }
+    let item = item_of(h);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{}\nClick to see it with the other matches; double-click to open; right-click for more.",
+            h.path.display()
+        ))
+        .context_menu(|ui| {
+            if let Some(a) = file_menu(ui, &item) {
+                *out = Some(ReplyClick::Menu(item.clone(), a));
             }
         });
-    open
+}
+
+/// A list row for a search hit outside a listing (right-click actions).
+fn item_of(h: &trantor_domain::SearchHit) -> ListItem {
+    let extension = ext_of_name(&h.file_name);
+    ListItem {
+        file_id: h.file_id,
+        root_id: h.root_id,
+        name: h.file_name.clone(),
+        folder: folder_of(&h.display_path),
+        path: h.path.clone(),
+        size_bytes: h.size_bytes,
+        modified_at: h.modified_at,
+        state: h.state,
+        category: FileCategory::of_extension(extension.as_deref()),
+        extension,
+        match_kind: Some(h.match_kind),
+        excerpt: h.excerpt.clone(),
+        location: None,
+        dup_set: None,
+        dup_copies: 0,
+    }
+}
+
+/// One section of a reply: a card with its total, type chips, best files
+/// and "Show all".
+fn section_card(
+    ui: &mut egui::Ui,
+    sec: &trantor_app::SectionSummary,
+    out: &mut Option<ReplyClick>,
+) {
+    let color = section_color(sec.section);
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(Stroke::new(
+            1.0,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 12,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(sec.section.title())
+                        .strong()
+                        .size(15.0)
+                        .color(color),
+                );
+                if sec.unavailable.is_none() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(with_thousands(sec.total()))
+                                .strong()
+                                .size(22.0),
+                        );
+                    });
+                }
+            });
+            if let Some(why) = &sec.unavailable {
+                ui.add_space(6.0);
+                ui.label(RichText::new(why).weak().italics());
+                if sec.section == SearchSection::Meaning && ui.link("Open settings").clicked() {
+                    *out = Some(ReplyClick::Settings);
+                }
+                return;
+            }
+            if sec.total() == 0 {
+                ui.add_space(6.0);
+                ui.label(RichText::new("No matches.").weak());
+                return;
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for c in FileCategory::ALL {
+                    let n = sec.counts.get(c);
+                    if n > 0 && type_chip(ui, c, n) {
+                        *out = Some(ReplyClick::Open(sec.section, Some(c)));
+                    }
+                }
+            });
+            ui.add_space(2.0);
+            for top in &sec.top {
+                top_file_row(ui, sec.section, top, out);
+            }
+            ui.add_space(6.0);
+            let mut t = format!("Show all {}  »", with_thousands(sec.total()));
+            if sec.capped {
+                t = format!("Show the best {}  »", with_thousands(sec.total()));
+            }
+            if ui.link(RichText::new(t).color(color)).clicked() {
+                *out = Some(ReplyClick::Open(sec.section, None));
+            }
+        });
+    // Colored band along the top edge.
+    let r = frame.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(r.left_top(), egui::pos2(r.right(), r.top() + 3.0)),
+        CornerRadius {
+            nw: 10,
+            ne: 10,
+            sw: 0,
+            se: 0,
+        },
+        color,
+    );
+}
+
+/// Trantor's answer to one search: a summary line and three section cards
+/// side by side.
+fn reply_block(ui: &mut egui::Ui, turn: &ChatTurn) -> Option<ReplyClick> {
+    let mut out = None;
+    let o: &SearchOverview = match &turn.result {
+        Ok(o) => o,
+        Err(e) => {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Search failed: {e}"));
+            return None;
+        }
+    };
+    let n = |s| o.section(s).map_or(0, trantor_app::SectionSummary::total);
+    ui.horizontal_wrapped(|ui| {
+        let total = o.total();
+        if total == 0 {
+            ui.label(RichText::new(format!("Nothing found in {}.", turn.scope)).strong());
+        } else {
+            ui.label(
+                RichText::new(format!("{} results", with_thousands(total)))
+                    .strong()
+                    .size(15.0),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "in {} · {} by name · {} with the exact words · {} by meaning",
+                    turn.scope,
+                    with_thousands(n(SearchSection::Names)),
+                    with_thousands(n(SearchSection::Content)),
+                    with_thousands(n(SearchSection::Meaning))
+                ))
+                .weak(),
+            );
+        }
+        if o.index_incomplete {
+            ui.label(RichText::new("· index still catching up").weak().italics());
+        }
+    });
+    ui.add_space(8.0);
+    let wide = ui.available_width() > 760.0;
+    if wide {
+        ui.columns(3, |cols| {
+            for (col, sec) in cols.iter_mut().zip(&o.sections) {
+                section_card(col, sec, &mut out);
+            }
+        });
+    } else {
+        for sec in &o.sections {
+            section_card(ui, sec, &mut out);
+            ui.add_space(8.0);
+        }
+    }
+    out
 }
 
 struct TrantorApp {
@@ -394,6 +587,8 @@ struct TrantorApp {
     /// Facts for the file shown in the preview pane.
     facts: Option<(FileId, FileFacts)>,
     facts_pending: Option<(FileId, mpsc::Receiver<FileFacts>)>,
+    /// The search composer had keyboard focus last frame (for its outline).
+    composer_focused: bool,
 }
 
 impl TrantorApp {
@@ -410,6 +605,7 @@ impl TrantorApp {
             about_open: false,
             facts: None,
             facts_pending: None,
+            composer_focused: false,
         }
     }
 
@@ -1388,8 +1584,7 @@ impl TrantorApp {
         egui::Panel::bottom("composer")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
             .show(ui, |ui| self.composer(ui));
-        let mut open: Option<(usize, SearchSection, Option<FileCategory>)> = None;
-        let mut settings = false;
+        let mut click: Option<(usize, ReplyClick)> = None;
         egui::ScrollArea::vertical()
             .id_salt("chat")
             .stick_to_bottom(true)
@@ -1404,8 +1599,8 @@ impl TrantorApp {
                 for (i, turn) in turns.iter().enumerate() {
                     question_bubble(ui, &turn.query);
                     ui.add_space(6.0);
-                    if let Some(hit) = reply_block(ui, i, turn, &mut settings) {
-                        open = Some(hit);
+                    if let Some(c) = reply_block(ui, turn) {
+                        click = Some((i, c));
                     }
                     if i == last && turn.asked_ai {
                         ui.add_space(6.0);
@@ -1414,11 +1609,23 @@ impl TrantorApp {
                     ui.add_space(16.0);
                 }
             });
-        if let Some((turn, section, cat)) = open {
-            self.state.open_results(turn, section, cat);
-        }
-        if settings {
-            self.state.open_settings();
+        match click {
+            Some((turn, ReplyClick::Open(section, cat))) => {
+                self.state.open_results(turn, section, cat);
+            }
+            Some((turn, ReplyClick::File(section, id))) => {
+                self.state.open_results(turn, section, None);
+                if let Some(i) = self.state.items.iter().position(|x| x.file_id == id) {
+                    self.state.selected = Some(i);
+                    self.scroll_to_selected = true;
+                }
+            }
+            Some((_, ReplyClick::Menu(item, a))) => {
+                let ctx = ui.ctx().clone();
+                self.file_action(&ctx, &item, a);
+            }
+            Some((_, ReplyClick::Settings)) => self.state.open_settings(),
+            None => {}
         }
     }
 
@@ -1442,37 +1649,48 @@ impl TrantorApp {
     fn composer(&mut self, ui: &mut egui::Ui) {
         let ai = self.state.ai.configured;
         let busy = matches!(self.state.ai.answer, AiAnswerState::Working { .. });
+        let accent = category_color(FileCategory::Docs);
         let mut send = false;
         let mut ask = false;
+        let mut pick_root: Option<Option<trantor_domain::RootId>> = None;
+        let focused = self.composer_focused;
         egui::Frame::new()
             .fill(ui.visuals().extreme_bg_color)
-            .stroke(Stroke::new(
-                1.0,
-                ui.visuals().widgets.inactive.bg_stroke.color,
-            ))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(10.0)
+            .stroke(if focused {
+                Stroke::new(1.5, accent)
+            } else {
+                Stroke::new(1.0, ui.visuals().widgets.inactive.bg_stroke.color)
+            })
+            .corner_radius(CornerRadius::same(24))
+            .inner_margin(egui::Margin {
+                left: 16,
+                right: 8,
+                top: 8,
+                bottom: 8,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let buttons = if ai { 170.0 } else { 90.0 };
+                    search_icon(ui, ui.visuals().weak_text_color());
+                    let right = if ai { 270.0 } else { 200.0 };
                     let edit = ui.add(
                         egui::TextEdit::multiline(&mut self.state.query)
                             .hint_text(
-                                "Search file names, words inside files and meaning…   \
-                                 (Enter to search, Shift+Enter for a new line)",
+                                "Search names, words inside files, or describe what you need…",
                             )
-                            .desired_rows(2)
+                            .font(egui::FontId::proportional(15.0))
+                            .desired_rows(1)
                             .return_key(egui::KeyboardShortcut::new(
                                 egui::Modifiers::SHIFT,
                                 egui::Key::Enter,
                             ))
                             .frame(egui::Frame::NONE)
-                            .desired_width(ui.available_width() - buttons),
+                            .desired_width((ui.available_width() - right).max(120.0)),
                     );
                     if self.focus_search {
                         edit.request_focus();
                         self.focus_search = false;
                     }
+                    self.composer_focused = edit.has_focus();
                     if edit.has_focus() {
                         let (enter, cmd) = ui.input(|i| {
                             (
@@ -1487,42 +1705,74 @@ impl TrantorApp {
                         }
                     }
                     let empty = self.state.query.trim().is_empty();
-                    ui.vertical(|ui| {
-                        let b = egui::Button::new(
-                            RichText::new("  Search  ").color(Color32::WHITE).strong(),
-                        )
-                        .fill(category_color(FileCategory::Docs))
-                        .corner_radius(CornerRadius::same(8));
-                        if ui.add_enabled(!empty, b).clicked() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Round send button.
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                        let fill = if empty {
+                            accent.gamma_multiply(0.45)
+                        } else if resp.hovered() {
+                            accent
+                        } else {
+                            accent.gamma_multiply(0.9)
+                        };
+                        ui.painter().circle_filled(rect.center(), 17.0, fill);
+                        arrow_icon(ui.painter(), rect, Color32::WHITE);
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Search (Enter)")
+                            .clicked()
+                            && !empty
+                        {
                             send = true;
                         }
                         if ai
                             && ui
                                 .add_enabled(
                                     !busy && !empty,
-                                    egui::Button::new(RichText::new("Ask AI").color(AI_COLOR)),
+                                    egui::Button::new(RichText::new("Ask AI").color(AI_COLOR))
+                                        .corner_radius(CornerRadius::same(12)),
                                 )
                                 .on_hover_text(ai_copy::ask_tooltip(&self.state.ai.host))
                                 .clicked()
                         {
                             ask = true;
                         }
+                        // Folder scope.
+                        let current = self.state.root_filter;
+                        let label = current
+                            .and_then(|id| self.state.roots.iter().find(|r| r.id == id))
+                            .map_or("All folders".to_owned(), |r| r.display_name.clone());
+                        egui::ComboBox::from_id_salt("scope")
+                            .selected_text(format!("In: {label}"))
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(current.is_none(), "All folders")
+                                    .clicked()
+                                {
+                                    pick_root = Some(None);
+                                }
+                                for r in &self.state.roots {
+                                    if ui
+                                        .selectable_label(current == Some(r.id), &r.display_name)
+                                        .clicked()
+                                    {
+                                        pick_root = Some(Some(r.id));
+                                    }
+                                }
+                            });
                     });
                 });
             });
         ui.horizontal(|ui| {
-            let place = self
-                .state
-                .root_filter
-                .and_then(|id| self.state.roots.iter().find(|r| r.id == id))
-                .map_or("all folders".to_owned(), |r| r.display_name.clone());
-            ui.label(
-                RichText::new(format!(
-                    "Searching in {place}. Pick a folder on the left to narrow it."
-                ))
-                .small()
-                .weak(),
-            );
+            ui.add_space(16.0);
+            let mut hint = "Enter to search · Shift+Enter new line · Esc clear".to_owned();
+            if ai {
+                hint =
+                    "Enter to search · Shift+Enter new line · Ctrl+Enter ask AI · Esc clear".into();
+            }
+            ui.label(RichText::new(hint).size(11.0).weak());
             if !self.state.chat.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Clear conversation").clicked() {
@@ -1531,6 +1781,10 @@ impl TrantorApp {
                 });
             }
         });
+        if let Some(r) = pick_root {
+            self.state.select_root(r);
+            self.focus_search = true;
+        }
         if ask {
             self.state.ask_ai();
             self.focus_search = true;

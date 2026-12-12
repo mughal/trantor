@@ -55,8 +55,19 @@ impl SearchSection {
     }
 }
 
+/// Files shown on a section's card before "Show all".
+pub const TOP_FILES: usize = 4;
+
+/// One of a section's best files, shown on its card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopFile {
+    pub hit: SearchHit,
+    /// Exact-words section: how often the search occurs in the file.
+    pub times: Option<u64>,
+}
+
 /// Counts of one section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SectionSummary {
     pub section: SearchSection,
     /// Matching files per type.
@@ -67,6 +78,8 @@ pub struct SectionSummary {
     /// Why this section could not be searched ("Search by meaning is off"),
     /// so the panel can say so instead of showing zero.
     pub unavailable: Option<String>,
+    /// The best [`TOP_FILES`] files, best first.
+    pub top: Vec<TopFile>,
 }
 
 impl SectionSummary {
@@ -77,7 +90,7 @@ impl SectionSummary {
 }
 
 /// The three sections for one query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SearchOverview {
     pub query: String,
     pub sections: Vec<SectionSummary>,
@@ -164,6 +177,14 @@ pub fn from_combined(
                 } else {
                     None
                 },
+                top: hits
+                    .iter()
+                    .take(TOP_FILES)
+                    .map(|h| TopFile {
+                        hit: h.clone(),
+                        times: None,
+                    })
+                    .collect(),
             }
         })
         .collect();

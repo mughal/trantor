@@ -388,6 +388,7 @@ fn meaning_summary(shared: &Shared, req: &SearchRequest) -> crate::SectionSummar
         counts: CategoryCounts::default(),
         capped: false,
         unavailable: Some("Search by meaning is not in this build".into()),
+        top: Vec::new(),
     };
     #[cfg(feature = "semantic")]
     {
@@ -396,6 +397,15 @@ fn meaning_summary(shared: &Shared, req: &SearchRequest) -> crate::SectionSummar
             Some(Ok(page)) => {
                 out.capped = page.hits.len() as u64 >= u64::from(req.limit);
                 out.counts = crate::overview::count_hits(&page.hits);
+                out.top = page
+                    .hits
+                    .iter()
+                    .take(crate::overview::TOP_FILES)
+                    .map(|h| crate::TopFile {
+                        hit: h.clone(),
+                        times: None,
+                    })
+                    .collect();
                 out.unavailable = None;
             }
             Some(Err(e)) => {
@@ -769,18 +779,37 @@ impl AppCommands for LocalApp {
                 .count_by_extension(&req, source)
                 .map(|rows| CategoryCounts::from_extension_counts(&rows))
         };
+        let mut top_req = req.clone();
+        top_req.limit = crate::overview::TOP_FILES as u32;
+        let top = |source| -> TrantorResult<Vec<crate::TopFile>> {
+            let page = store.find_from(&top_req, source, &[], &CancelToken::new())?;
+            page.hits
+                .into_iter()
+                .map(|hit| {
+                    let times = if source == HitSource::Content {
+                        self.exact_matches(hit.file_id, &req.query)?
+                            .map(|m| m.times())
+                    } else {
+                        None
+                    };
+                    Ok(crate::TopFile { hit, times })
+                })
+                .collect()
+        };
         let mut sections = vec![
             SectionSummary {
                 section: SearchSection::Names,
                 counts: counted(HitSource::Names)?,
                 capped: false,
                 unavailable: None,
+                top: top(HitSource::Names)?,
             },
             SectionSummary {
                 section: SearchSection::Content,
                 counts: counted(HitSource::Content)?,
                 capped: false,
                 unavailable: None,
+                top: top(HitSource::Content)?,
             },
         ];
         sections.push(meaning_summary(&self.shared, &req));

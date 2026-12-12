@@ -28,7 +28,7 @@ pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCat
 pub use dupes::{DuplicateCounts, DuplicateStat};
 pub use local::{LocalApp, LocalOptions};
 pub use mock::MockApp;
-pub use overview::{MatchCount, SearchOverview, SearchSection, SectionSummary};
+pub use overview::{MatchCount, SearchOverview, SearchSection, SectionSummary, TopFile};
 pub use suggest::{FolderSuggestion, suggested_folders};
 pub use trantor_storage::DuplicatePage;
 
