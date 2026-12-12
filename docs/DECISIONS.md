@@ -15,3 +15,4 @@ Each nontrivial decision gets `docs/adr/NNNN-short-name.md` with: Status / Conte
 | 0009 | Proposed | OCR and optional model distribution policy |
 | 0010 | Proposed | Reverse-image match classification and threshold calibration |
 | [0011](adr/0011-phase0-contracts.md) | Accepted | Phase 0 public contracts, crate boundaries, migration ownership |
+| [0013](adr/0013-file-hashes-and-removing-copies.md) | Accepted | Show file hashes, search by SHA-256, move duplicate copies to the Recycle Bin after re-checking |

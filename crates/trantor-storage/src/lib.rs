@@ -29,7 +29,7 @@ mod vectors;
 pub use browse::{ListFilter, ListOrder};
 pub use clock::{Clock, ManualClock};
 pub use content::{ContentCounts, ContentInfo, ContentMeta, ExtractOutcome, NewExtraction};
-pub use dupes::{DuplicatePage, DuplicateRow, HASHABLE_SKIP_REASONS};
+pub use dupes::{DuplicatePage, DuplicateRow, HASHABLE_SKIP_REASONS, HashCoverage, HashScope};
 pub use files::{ScanSink, ScanTotals};
 pub use kinds::{KindCheck, KindCounts, KindSource, TYPE_KEY_SQL};
 pub use search::HitSource;

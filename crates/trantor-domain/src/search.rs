@@ -90,6 +90,8 @@ pub enum MatchKind {
     Semantic,
     /// Words in the file's AI summary (optional LLM feature).
     Summary,
+    /// The file's SHA-256 equals the hash that was searched for.
+    Hash,
 }
 
 /// One search result.

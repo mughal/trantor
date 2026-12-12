@@ -5,6 +5,22 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added
+- The preview pane shows a file's SHA-256 hash, with Copy and Find
+  buttons. A missing hash is calculated on the spot (automatically up to
+  256 MB, with a Calculate button for bigger files).
+- Search by hash: paste a SHA-256 (any case, `sha256:` label or spaces are
+  fine) into search to list every file with exactly that content. MD5 and
+  SHA-1 values get a note that only SHA-256 is kept. A new "Hash every
+  file" setting (Settings > Indexing, off by default) lets the search find
+  files that have no copy.
+- Remove duplicate copies: in a duplicates list, "Keep this one, remove the
+  other copies…" asks which copies to move to the Recycle Bin and moves
+  them only after you confirm. Right before moving, Trantor reads the kept
+  file and every copy again and leaves any copy that changed, is not
+  identical, or is the same file under another name. Nothing is ever
+  deleted permanently. See ADR-0013.
+
 ## [0.0.6] — 2026-12-12
 
 ### Added

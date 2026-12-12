@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
     AiAnswerState, AiConfig, AiStatus, AiTest, AppCommands, BrowseOrder, BrowseRequest,
-    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, FileTypeStatus, IndexHealth,
-    MatchCount, SearchOverview, SearchSection, SemanticState, SemanticStatus, ai_copy,
-    semantic_copy, suggested_folders,
+    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, FileTypeStatus, HashLookup,
+    IndexHealth, MatchCount, RecycleReport, RecycleStatus, SearchOverview, SearchSection,
+    SemanticState, SemanticStatus, ai_copy, semantic_copy, suggested_folders,
 };
 use trantor_domain::{
     FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
@@ -100,6 +100,30 @@ fn number_sets(rows: Vec<(ListItem, Option<String>)>) -> Vec<ListItem> {
         }
     }
     out
+}
+
+/// Files up to this size are hashed as soon as their details are shown;
+/// larger ones wait for the "Calculate" button.
+pub const AUTO_HASH_BYTES: u64 = 256 * 1024 * 1024;
+
+/// "Keep this copy, move the others to the Recycle Bin", waiting for the
+/// user to confirm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecyclePlan {
+    pub keep: ListItem,
+    /// The other copies, each with its "remove" tick (all ticked at first).
+    pub remove: Vec<(ListItem, bool)>,
+}
+
+impl RecyclePlan {
+    /// Copies ticked for removal and the bytes they use.
+    #[must_use]
+    pub fn chosen(&self) -> (usize, u64) {
+        self.remove
+            .iter()
+            .filter(|(_, on)| *on)
+            .fold((0, 0), |(n, b), (i, _)| (n + 1, b + i.size_bytes))
+    }
 }
 
 /// How long a footer confirmation stays visible.
@@ -371,6 +395,18 @@ pub struct DesktopState<A: AppCommands> {
     /// How often the search's words occur in the selected file of an
     /// exact-words tab (file, count if its text is indexed).
     pub matches: Option<(FileId, Option<MatchCount>)>,
+    /// SHA-256 of the selected file, or why it is not shown.
+    pub hash: Option<(FileId, HashLookup)>,
+    /// Last file whose hash was calculated automatically (once per file).
+    hash_requested: Option<FileId>,
+    /// Hash every file, not only possible copies (Settings, General).
+    pub hash_every_file: bool,
+    /// Copies about to be moved to the Recycle Bin, waiting for "Move".
+    pub recycle_plan: Option<RecyclePlan>,
+    /// Moving copies to the Recycle Bin (progress), refreshed with the rest.
+    pub recycle: RecycleStatus,
+    /// Outcome of the last move, shown until closed.
+    pub recycle_result: Option<Result<RecycleReport, String>>,
 }
 
 impl<A: AppCommands> DesktopState<A> {
@@ -433,6 +469,12 @@ impl<A: AppCommands> DesktopState<A> {
             tabs: Vec::new(),
             next_tab: 1,
             matches: None,
+            hash: None,
+            hash_requested: None,
+            hash_every_file: false,
+            recycle_plan: None,
+            recycle: RecycleStatus::Idle,
+            recycle_result: None,
         };
         s.refresh();
         if s.roots.is_empty() {
@@ -719,11 +761,13 @@ impl<A: AppCommands> DesktopState<A> {
     /// Load the AI summary of the selected file when the selection changed
     /// (or `force`).
     pub fn sync_summary(&mut self, force: bool) {
-        let Some(id) = self.selected_item().map(|i| i.file_id) else {
+        let Some((id, size)) = self.selected_item().map(|i| (i.file_id, i.size_bytes)) else {
             self.summary = None;
             self.detected = None;
+            self.hash = None;
             return;
         };
+        self.sync_hash(id, size, force);
         if !force && self.summary.as_ref().is_some_and(|(f, _)| *f == id) {
             return;
         }
@@ -731,6 +775,114 @@ impl<A: AppCommands> DesktopState<A> {
         self.summary = Some((id, s));
         let d = self.app.detected_type(id).ok().flatten();
         self.detected = Some((id, d));
+    }
+
+    /// Look up the selected file's hash; calculate it at once when it is
+    /// missing and the file is small enough.
+    fn sync_hash(&mut self, id: FileId, size: u64, force: bool) {
+        let have = self.hash.as_ref().is_some_and(|(f, _)| *f == id);
+        let computing = matches!(&self.hash, Some((f, HashLookup::Computing)) if *f == id);
+        if have && !force && !computing {
+            return;
+        }
+        let Ok(h) = self.app.file_hash(id) else {
+            self.hash = None;
+            return;
+        };
+        if h == HashLookup::NotYet && size <= AUTO_HASH_BYTES && self.hash_requested != Some(id) {
+            self.hash_requested = Some(id);
+            if self.app.compute_hash(id).is_ok() {
+                self.hash = Some((id, HashLookup::Computing));
+                return;
+            }
+        }
+        self.hash = Some((id, h));
+    }
+
+    /// "Calculate" pressed for the selected file's hash.
+    pub fn calculate_hash(&mut self) {
+        let Some(id) = self.selected_item().map(|i| i.file_id) else {
+            return;
+        };
+        self.hash_requested = Some(id);
+        match self.app.compute_hash(id) {
+            Ok(()) => self.hash = Some((id, HashLookup::Computing)),
+            Err(e) => self.error = Some(e.message),
+        }
+    }
+
+    /// Turn hashing of every file on or off (Settings).
+    pub fn set_hash_every_file(&mut self, on: bool) {
+        if self.report(self.app.set_hash_every_file(on)).is_some() {
+            self.hash_every_file = on;
+            self.set_notice(if on {
+                "Every file will be hashed in the background"
+            } else {
+                "Only files that may have a copy will be hashed"
+            });
+        }
+    }
+
+    /// Start "keep the selected copy" in a duplicates listing: every other
+    /// copy of its set is offered for the Recycle Bin, for confirmation.
+    pub fn plan_keep_selected(&mut self) {
+        let Some(keep) = self.selected_item().cloned() else {
+            return;
+        };
+        let remove: Vec<(ListItem, bool)> = self
+            .other_copies()
+            .into_iter()
+            .map(|i| (i.clone(), true))
+            .collect();
+        if remove.is_empty() || keep.state != FileState::Present {
+            return;
+        }
+        self.recycle_plan = Some(RecyclePlan { keep, remove });
+    }
+
+    /// "Move to Recycle Bin" pressed in the confirmation.
+    pub fn confirm_recycle(&mut self) {
+        let Some(plan) = self.recycle_plan.take() else {
+            return;
+        };
+        let ids: Vec<FileId> = plan
+            .remove
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(i, _)| i.file_id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if self
+            .report(self.app.recycle_duplicates(plan.keep.file_id, &ids))
+            .is_some()
+        {
+            self.recycle = self.app.recycle_status();
+        }
+    }
+
+    /// Pick up progress of a move to the Recycle Bin; when it ends, keep its
+    /// outcome for display and reload the counts and listing.
+    pub fn sync_recycle(&mut self) {
+        let was_running = matches!(self.recycle, RecycleStatus::Running { .. });
+        self.recycle = self.app.recycle_status();
+        let outcome = match &self.recycle {
+            RecycleStatus::Done(r) => Some(Ok(r.clone())),
+            RecycleStatus::Failed(e) => Some(Err(e.clone())),
+            _ => None,
+        };
+        if let Some(o) = outcome {
+            self.app.clear_recycle_status();
+            self.recycle = RecycleStatus::Idle;
+            self.recycle_result = Some(o);
+            if let Some(d) = self.report(self.app.duplicate_counts(self.root_filter)) {
+                self.dupes = d;
+            }
+            self.reload();
+        } else if was_running && self.recycle == RecycleStatus::Idle {
+            self.reload();
+        }
     }
 
     /// Count the search's words in the selected file when an exact-words
@@ -862,6 +1014,8 @@ impl<A: AppCommands> DesktopState<A> {
         }
         self.load_semantic();
         self.load_ai();
+        self.hash_every_file = self.app.hash_every_file();
+        self.sync_recycle();
         self.sync_summary(true);
         if let Some(c) = self.report(self.app.category_counts(self.root_filter)) {
             self.counts = c;
@@ -1626,6 +1780,50 @@ mod tests {
         s.selected = Some(3);
         let others: Vec<_> = s.other_copies().iter().map(|i| i.file_id).collect();
         assert_eq!(others, [FileId(4)]);
+    }
+
+    #[test]
+    fn keeping_a_copy_offers_the_others_and_needs_a_confirm() {
+        let mut s = state();
+        let base = ListItem::from_record(
+            s.app()
+                .list_files(&BrowseRequest::default())
+                .expect("list")
+                .files[0]
+                .clone(),
+            &s.roots,
+        );
+        let rows = ["aa", "aa", "aa", "bb", "bb"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let mut it = base.clone();
+                it.file_id = FileId(i as i64);
+                it.size_bytes = 10;
+                it.state = FileState::Present;
+                (it, Some(h.to_owned()))
+            })
+            .collect();
+        s.items = number_sets(rows);
+        s.view = View::Duplicates(None);
+        s.selected = Some(1);
+        s.plan_keep_selected();
+        let plan = s.recycle_plan.clone().expect("plan");
+        assert_eq!(plan.keep.file_id, FileId(1));
+        let ids: Vec<_> = plan.remove.iter().map(|(i, _)| i.file_id).collect();
+        assert_eq!(ids, [FileId(0), FileId(2)]);
+        assert_eq!(plan.chosen(), (2, 20));
+        // Untick one; the mock refuses to move anything and says so.
+        s.recycle_plan.as_mut().expect("plan").remove[0].1 = false;
+        assert_eq!(s.recycle_plan.as_ref().expect("plan").chosen(), (1, 10));
+        s.confirm_recycle();
+        assert!(s.recycle_plan.is_none());
+        assert!(s.error.is_some(), "mock has no Recycle Bin");
+        // A file without copies offers nothing.
+        s.items.truncate(1);
+        s.selected = Some(0);
+        s.plan_keep_selected();
+        assert!(s.recycle_plan.is_none());
     }
 
     #[test]

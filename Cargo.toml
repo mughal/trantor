@@ -51,6 +51,8 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 sqlite-vec = "0.1.9"
+# Send duplicate copies to the Recycle Bin (never a permanent delete).
+trash = { version = "5.4", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

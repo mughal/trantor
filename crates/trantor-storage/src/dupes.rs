@@ -19,9 +19,9 @@ use crate::files::{FILE_COLUMNS, row_to_file};
 use crate::kinds::TYPE_KEY_SQL;
 use crate::store::Store;
 use crate::to_err;
-use rusqlite::params;
 use rusqlite::types::Value;
-use trantor_domain::{FileRecord, RootId, TrantorResult};
+use rusqlite::{OptionalExtension, params};
+use trantor_domain::{FileId, FileRecord, RootId, TrantorResult};
 
 /// Scanner skip reasons that only mean "no text extraction" (a file type
 /// without an extractor, or larger than the root's content limit). Such
@@ -37,6 +37,10 @@ const HASHABLE: &str = "f.size > 0 AND f.state = 'present' AND r.state <> 'offli
      AND (f.skip_reason IS NULL OR f.skip_reason IN \
      ('metadata only: file type', 'metadata only: too large'))";
 
+/// Files still waiting for a hash (any size, see [`HashScope::Everything`]).
+const NEEDS_ANY_HASH: &str = "f.content_hash IS NULL \
+     AND NOT EXISTS (SELECT 1 FROM hash_failures h WHERE h.file_id = f.id)";
+
 /// Files still waiting for a hash that have a same-size partner.
 const NEEDS_HASH: &str = "f.content_hash IS NULL \
      AND NOT EXISTS (SELECT 1 FROM hash_failures h WHERE h.file_id = f.id) \
@@ -44,6 +48,36 @@ const NEEDS_HASH: &str = "f.content_hash IS NULL \
          WHERE g.size = f.size AND g.id <> f.id AND g.size > 0 AND g.state = 'present' \
          AND q.state <> 'offline' AND (g.skip_reason IS NULL OR g.skip_reason IN \
          ('metadata only: file type', 'metadata only: too large')))";
+
+/// Which files background hashing covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HashScope {
+    /// Only files that share their size with another file: enough to find
+    /// every exact duplicate while reading as little as possible.
+    #[default]
+    SameSizeOnly,
+    /// Every readable file, so a search by hash can find any file. Reads
+    /// every byte once (the user turns this on in Settings).
+    Everything,
+}
+
+impl HashScope {
+    const fn condition(self) -> &'static str {
+        match self {
+            Self::SameSizeOnly => NEEDS_HASH,
+            Self::Everything => NEEDS_ANY_HASH,
+        }
+    }
+}
+
+/// How far hashing has got among the visible files of some roots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HashCoverage {
+    /// Visible files with a known hash.
+    pub hashed: u64,
+    /// Visible files that could be hashed but have no hash yet.
+    pub unhashed: u64,
+}
 
 /// One `(content, extension)` slice of a duplicate set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +108,17 @@ impl Store {
     /// Up to `limit` files that need a hash for duplicate detection,
     /// smallest first so whole size groups finish early.
     pub fn pending_hash(&self, limit: u32) -> TrantorResult<Vec<FileRecord>> {
+        self.pending_hash_in(HashScope::SameSizeOnly, limit)
+    }
+
+    /// Like [`Self::pending_hash`] for the given scope.
+    pub fn pending_hash_in(&self, scope: HashScope, limit: u32) -> TrantorResult<Vec<FileRecord>> {
+        let needs = scope.condition();
         self.read(|conn| {
             let mut stmt = conn
                 .prepare_cached(&format!(
                     "SELECT {FILE_COLUMNS} FROM files f JOIN roots r ON r.id = f.root_id \
-                     WHERE {HASHABLE} AND {NEEDS_HASH} ORDER BY f.size, f.id LIMIT ?1"
+                     WHERE {HASHABLE} AND {needs} ORDER BY f.size, f.id LIMIT ?1"
                 ))
                 .map_err(to_err)?;
             let mut rows = stmt.query(params![i64::from(limit)]).map_err(to_err)?;
@@ -92,11 +132,17 @@ impl Store {
 
     /// How many files still wait for a duplicate-check hash.
     pub fn pending_hash_count(&self) -> TrantorResult<u64> {
+        self.pending_hash_count_in(HashScope::SameSizeOnly)
+    }
+
+    /// Like [`Self::pending_hash_count`] for the given scope.
+    pub fn pending_hash_count_in(&self, scope: HashScope) -> TrantorResult<u64> {
+        let needs = scope.condition();
         self.read(|conn| {
             let n: i64 = conn
                 .prepare_cached(&format!(
                     "SELECT COUNT(*) FROM files f JOIN roots r ON r.id = f.root_id \
-                     WHERE {HASHABLE} AND {NEEDS_HASH}"
+                     WHERE {HASHABLE} AND {needs}"
                 ))
                 .map_err(to_err)?
                 .query_row([], |r| r.get(0))
@@ -142,6 +188,119 @@ impl Store {
             .execute(params![file.id.0, reason, now])
             .map_err(to_err)?;
             Ok(true)
+        })
+    }
+
+    /// `file` if it may be read for hashing on request (present, online,
+    /// not a cloud-only placeholder or other never-opened file), else `None`.
+    pub fn hashable_file(&self, file: FileId) -> TrantorResult<Option<FileRecord>> {
+        self.read(|conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {FILE_COLUMNS} FROM files f JOIN roots r ON r.id = f.root_id \
+                     WHERE f.id = ?1 AND {HASHABLE}"
+                ))
+                .map_err(to_err)?;
+            let mut rows = stmt.query(params![file.0]).map_err(to_err)?;
+            match rows.next().map_err(to_err)? {
+                Some(row) => Ok(Some(row_to_file(row)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Why `file` could not be hashed, if an attempt failed.
+    pub fn hash_failure(&self, file: FileId) -> TrantorResult<Option<String>> {
+        self.read(|conn| {
+            conn.prepare_cached("SELECT reason FROM hash_failures WHERE file_id = ?1")
+                .map_err(to_err)?
+                .query_row(params![file.0], |r| r.get(0))
+                .optional()
+                .map_err(to_err)
+        })
+    }
+
+    /// Visible files (present or unreadable, online roots) whose content is
+    /// exactly `hash`, within `roots` (empty = all), by path.
+    pub fn files_with_hash(
+        &self,
+        hash: &[u8; 32],
+        roots: &[RootId],
+    ) -> TrantorResult<Vec<FileRecord>> {
+        let (where_sql, mut values) = where_clause(&ListFilter::default());
+        let mut sql = format!(
+            "SELECT {FILE_COLUMNS} FROM files f JOIN roots r ON r.id = f.root_id \
+             WHERE {where_sql} AND f.content_hash = ?"
+        );
+        values.push(Value::Blob(hash.to_vec()));
+        if !roots.is_empty() {
+            sql.push_str(&format!(
+                " AND f.root_id IN ({})",
+                vec!["?"; roots.len()].join(", ")
+            ));
+            values.extend(roots.iter().map(|r| Value::Integer(r.0)));
+        }
+        sql.push_str(" ORDER BY f.path_key, f.id");
+        self.read(|conn| {
+            let mut stmt = conn.prepare(&sql).map_err(to_err)?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(values.iter()))
+                .map_err(to_err)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(to_err)? {
+                out.push(row_to_file(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// How many visible files within `roots` (empty = all) have a known
+    /// hash, and how many could be hashed but are not yet.
+    pub fn hash_coverage(&self, roots: &[RootId]) -> TrantorResult<HashCoverage> {
+        let (where_sql, mut values) = where_clause(&ListFilter::default());
+        let mut sql = format!(
+            "SELECT COALESCE(SUM(f.content_hash IS NOT NULL), 0), \
+             COALESCE(SUM(f.content_hash IS NULL AND {HASHABLE} AND NOT EXISTS \
+             (SELECT 1 FROM hash_failures h WHERE h.file_id = f.id)), 0) \
+             FROM files f JOIN roots r ON r.id = f.root_id WHERE {where_sql}"
+        );
+        if !roots.is_empty() {
+            sql.push_str(&format!(
+                " AND f.root_id IN ({})",
+                vec!["?"; roots.len()].join(", ")
+            ));
+            values.extend(roots.iter().map(|r| Value::Integer(r.0)));
+        }
+        self.read(|conn| {
+            let (hashed, unhashed): (i64, i64) = conn
+                .prepare(&sql)
+                .map_err(to_err)?
+                .query_row(rusqlite::params_from_iter(values.iter()), |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(to_err)?;
+            Ok(HashCoverage {
+                hashed: col_u64(hashed),
+                unhashed: col_u64(unhashed),
+            })
+        })
+    }
+
+    /// Record that `file` was sent to the Recycle Bin by Trantor: it is
+    /// marked missing (as a scan would) so it leaves every listing at once.
+    /// Returns `false` if the row was not present any more.
+    pub fn mark_file_removed(&self, file: FileId) -> TrantorResult<bool> {
+        let now = self.now_ms();
+        self.write(|tx| {
+            let n = tx
+                .prepare_cached(
+                    "UPDATE files SET state = 'missing', updated_at = ?2 \
+                     WHERE id = ?1 AND state IN ('present', 'unreadable')",
+                )
+                .map_err(to_err)?
+                .execute(params![file.0, now])
+                .map_err(to_err)?;
+            Ok(n > 0)
         })
     }
 

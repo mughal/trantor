@@ -19,6 +19,9 @@ pub enum SearchSection {
     /// Similar meaning (needs the optional search model). A file can be in
     /// this list and in [`Self::Content`]: each list stands on its own.
     Meaning,
+    /// The search was a SHA-256 hash: files with exactly that content. The
+    /// only section of such a search; not part of [`Self::ALL`].
+    Hash,
 }
 
 impl SearchSection {
@@ -31,6 +34,7 @@ impl SearchSection {
             Self::Names => "File name matches",
             Self::Content => "Exact words inside files",
             Self::Meaning => "Close matches by meaning",
+            Self::Hash => "Files with this SHA-256 hash",
         }
     }
 
@@ -41,6 +45,7 @@ impl SearchSection {
             Self::Names => "Names",
             Self::Content => "Text",
             Self::Meaning => "Meaning",
+            Self::Hash => "Hash",
         }
     }
 
@@ -51,6 +56,7 @@ impl SearchSection {
             MatchKind::ExactFilename | MatchKind::Filename | MatchKind::Path => Self::Names,
             MatchKind::Content | MatchKind::Summary => Self::Content,
             MatchKind::Semantic => Self::Meaning,
+            MatchKind::Hash => Self::Hash,
         }
     }
 }

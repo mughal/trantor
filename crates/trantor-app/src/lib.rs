@@ -29,7 +29,10 @@ pub use browse::{
     BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCategory, code_language,
     language_counts, languages_line,
 };
-pub use dupes::{DuplicateCounts, DuplicateStat};
+pub use dupes::{
+    DuplicateCounts, DuplicateStat, HashLookup, RecycleReport, RecycleStatus, other_hash_kind,
+    parse_sha256,
+};
 pub use local::{LocalApp, LocalOptions};
 pub use mock::MockApp;
 pub use overview::{MatchCount, SearchOverview, SearchSection, SectionSummary, TopFile};
@@ -311,6 +314,52 @@ pub trait AppCommands: Send + Sync {
     ) -> TrantorResult<Option<(String, bool)>> {
         Ok(None)
     }
+
+    // ---- file hashes and duplicate clean-up ---------------------------
+
+    /// The SHA-256 of one file, if known, or why not.
+    fn file_hash(&self, _file: trantor_domain::FileId) -> TrantorResult<HashLookup> {
+        Ok(HashLookup::Unavailable(
+            "Hashes are not available here".to_owned(),
+        ))
+    }
+    /// Calculate one file's SHA-256 now, in the background (the user asked
+    /// or opened its details). [`Self::file_hash`] shows the result.
+    fn compute_hash(&self, _file: trantor_domain::FileId) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "Hashes are not available here",
+        ))
+    }
+    /// Whether every file is hashed in the background (for search by hash),
+    /// not only files that might have a copy.
+    fn hash_every_file(&self) -> bool {
+        false
+    }
+    /// Turn hashing of every file on or off (remembered).
+    fn set_hash_every_file(&self, _on: bool) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "Hashes are not available here",
+        ))
+    }
+    /// Send the copies `remove` of the file `keep` to the Recycle Bin, in
+    /// the background, after checking again that each is still a
+    /// byte-identical copy (see [`dupes::recycle_copies`]). Only on the
+    /// user's confirmed request. Progress in [`Self::recycle_status`].
+    fn recycle_duplicates(
+        &self,
+        _keep: trantor_domain::FileId,
+        _remove: &[trantor_domain::FileId],
+    ) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "Removing copies is not available here",
+        ))
+    }
+    /// Progress or outcome of the last [`Self::recycle_duplicates`].
+    fn recycle_status(&self) -> RecycleStatus {
+        RecycleStatus::Idle
+    }
+    /// Forget a finished [`RecycleStatus`] once it has been shown.
+    fn clear_recycle_status(&self) {}
 
     fn pause_indexing(&self) -> TrantorResult<()>;
     fn resume_indexing(&self) -> TrantorResult<()>;

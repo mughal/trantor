@@ -20,9 +20,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use trantor_app::facts::{FileFacts, file_facts};
 use trantor_app::{
-    AiAnswerState, AiTest, AppCommands, BrowseOrder, DuplicateStat, FileCategory, LocalApp,
-    MagikaState, SearchOverview, SearchSection, SemanticState, ai_copy, languages_line,
-    semantic_copy,
+    AiAnswerState, AiTest, AppCommands, BrowseOrder, DuplicateStat, FileCategory, HashLookup,
+    LocalApp, MagikaState, RecycleReport, RecycleStatus, SearchOverview, SearchSection,
+    SemanticState, ai_copy, languages_line, semantic_copy,
 };
 use trantor_desktop::state::{
     ChatTurn, DesktopState, ListItem, SettingsTab, View, download_progress, with_thousands,
@@ -304,8 +304,12 @@ const fn section_color(s: SearchSection) -> Color32 {
         SearchSection::Names => Color32::from_rgb(0x25, 0x63, 0xEB),
         SearchSection::Content => Color32::from_rgb(0x05, 0x96, 0x69),
         SearchSection::Meaning => AI_COLOR,
+        SearchSection::Hash => HASH_COLOR,
     }
 }
+
+/// Hash search results and the hash in the preview.
+const HASH_COLOR: Color32 = Color32::from_rgb(0x0E, 0x74, 0x90);
 
 /// What a click in a search reply asked for.
 enum ReplyClick {
@@ -317,6 +321,8 @@ enum ReplyClick {
     Menu(ListItem, FileAction),
     /// The search-by-meaning settings.
     Settings,
+    /// The "Hash every file" setting.
+    HashSettings,
 }
 
 /// A small clickable chip: colored dot, label and count. One widget, so
@@ -410,7 +416,7 @@ fn top_file_row(
     // A leading figure in the section's color ("3×", "83%"), then a weak
     // detail line (folder or the text around the match).
     let (lead, detail) = match section {
-        SearchSection::Names => {
+        SearchSection::Names | SearchSection::Hash => {
             let f = folder_of(&h.display_path);
             (
                 None,
@@ -552,6 +558,12 @@ fn section_card(
                 if sec.section == SearchSection::Meaning && ui.link("Open settings").clicked() {
                     *out = Some(ReplyClick::Settings);
                 }
+                if sec.section == SearchSection::Hash
+                    && why.contains("Hash every file")
+                    && ui.link("Open settings").clicked()
+                {
+                    *out = Some(ReplyClick::HashSettings);
+                }
                 return;
             }
             if sec.total() == 0 {
@@ -614,6 +626,27 @@ fn reply_block(ui: &mut egui::Ui, turn: &ChatTurn) -> Option<ReplyClick> {
             return None;
         }
     };
+    if let Some(sec) = o.section(SearchSection::Hash) {
+        let total = sec.total();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(match total {
+                    0 => format!("No file with this hash in {}.", turn.scope),
+                    1 => format!("1 file with this hash in {}", turn.scope),
+                    n => format!(
+                        "{} identical files with this hash in {}",
+                        with_thousands(n),
+                        turn.scope
+                    ),
+                })
+                .strong()
+                .size(15.0),
+            );
+        });
+        ui.add_space(8.0);
+        section_card(ui, sec, &mut out);
+        return out;
+    }
     let n = |s| o.section(s).map_or(0, trantor_app::SectionSummary::total);
     ui.horizontal_wrapped(|ui| {
         let total = o.total();
@@ -1427,6 +1460,11 @@ impl TrantorApp {
                     if self.state.total == 1 { "" } else { "s" }
                 )
             };
+            if dupes && let RecycleStatus::Running { done, total } = self.state.recycle {
+                label.push_str(&format!(
+                    "  · moving copies to the Recycle Bin ({done} of {total})"
+                ));
+            }
             if self.state.index_incomplete {
                 label.push_str(if dupes {
                     "  (still checking files, more may appear)"
@@ -1482,7 +1520,7 @@ impl TrantorApp {
         let folder_header = if self
             .state
             .current_tab()
-            .is_some_and(|t| t.section != SearchSection::Names)
+            .is_some_and(|t| !matches!(t.section, SearchSection::Names | SearchSection::Hash))
         {
             "Folder, or text found"
         } else {
@@ -1724,6 +1762,9 @@ impl TrantorApp {
                 self.file_action(&ctx, &item, a);
             }
             Some((_, ReplyClick::Settings)) => self.state.open_settings_at(SettingsTab::Meaning),
+            Some((_, ReplyClick::HashSettings)) => {
+                self.state.open_settings_at(SettingsTab::General);
+            }
             None => {}
         }
     }
@@ -1980,6 +2021,7 @@ impl TrantorApp {
                         MatchKind::Content => "words in the text",
                         MatchKind::Semantic => "similar meaning",
                         MatchKind::Summary => "words in the AI summary",
+                        MatchKind::Hash => "same SHA-256 hash",
                     });
                     ui.end_row();
                 }
@@ -2045,6 +2087,31 @@ impl TrantorApp {
                     .color(DUP_COLOR)
                     .strong(),
             );
+            let busy = matches!(self.state.recycle, RecycleStatus::Running { .. });
+            let n = copies.len();
+            if ui
+                .add_enabled(
+                    item.state == FileState::Present && !busy,
+                    egui::Button::new(
+                        RichText::new(format!(
+                            "Keep this one, remove the other {}…",
+                            if n == 1 {
+                                "copy".to_owned()
+                            } else {
+                                format!("{n} copies")
+                            }
+                        ))
+                        .color(DUP_COLOR),
+                    ),
+                )
+                .on_hover_text(
+                    "Choose which copies to move to the Recycle Bin. You confirm before \
+                     anything is moved, and you can restore them from the Recycle Bin.",
+                )
+                .clicked()
+            {
+                self.state.plan_keep_selected();
+            }
             for c in &copies {
                 let shown = if c.folder.is_empty() {
                     c.name.clone()
@@ -2062,9 +2129,78 @@ impl TrantorApp {
                 }
             }
         }
+        self.hash_row(ui, item);
         ui.add_space(6.0);
         ui.label(RichText::new("Location").weak());
         ui.add(egui::Label::new(item.path.display().to_string()).wrap());
+    }
+
+    /// The file's SHA-256 with a Copy button, or why it is not shown.
+    fn hash_row(&mut self, ui: &mut egui::Ui, item: &ListItem) {
+        let Some((id, lookup)) = self.state.hash.clone() else {
+            return;
+        };
+        if id != item.file_id {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SHA-256").weak()).on_hover_text(
+                "A fingerprint of the file's content: identical files have the same hash",
+            );
+            match &lookup {
+                HashLookup::Known(h) => {
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_text("Copy the hash")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(h.clone());
+                        self.state.set_notice("Hash copied");
+                    }
+                    if ui
+                        .small_button("Find")
+                        .on_hover_text("Search for files with this hash")
+                        .clicked()
+                    {
+                        self.state.query = h.clone();
+                        self.state.run_search();
+                    }
+                }
+                HashLookup::Computing => {
+                    ui.spinner();
+                    ui.label(RichText::new("Calculating…").weak());
+                }
+                HashLookup::NotYet => {
+                    if ui
+                        .small_button("Calculate")
+                        .on_hover_text(format!(
+                            "Read the whole file ({}) to calculate its hash",
+                            human_size(item.size_bytes)
+                        ))
+                        .clicked()
+                    {
+                        self.state.calculate_hash();
+                    }
+                }
+                HashLookup::Failed(why) => {
+                    ui.label(RichText::new(format!("Could not read it: {why}")).weak());
+                    if ui.small_button("Try again").clicked() {
+                        self.state.calculate_hash();
+                    }
+                }
+                HashLookup::Unavailable(why) => {
+                    ui.label(RichText::new(why).weak());
+                }
+            }
+        });
+        if let HashLookup::Known(h) = &lookup {
+            ui.add(
+                egui::Label::new(RichText::new(h).monospace().size(11.5).color(HASH_COLOR))
+                    .wrap()
+                    .selectable(true),
+            );
+        }
     }
 
     /// "budget appears 3 times" for a file in an exact-words tab.
@@ -2965,6 +3101,22 @@ impl TrantorApp {
             }
         });
         ui.add_space(16.0);
+        ui.label(RichText::new("File hashes").size(15.0).strong());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "To find identical copies, Trantor calculates a SHA-256 hash only for files \
+                 that have the same size as another file. Turn this on to hash every file, so \
+                 that pasting a hash into search can find any file. Each file is read once, \
+                 in the background; this can take a long time for big folders.",
+            )
+            .weak(),
+        );
+        let mut every = self.state.hash_every_file;
+        if ui.checkbox(&mut every, "Hash every file").changed() {
+            self.state.set_hash_every_file(every);
+        }
+        ui.add_space(16.0);
         ui.label(
             RichText::new("Updates and starting over")
                 .size(15.0)
@@ -3505,6 +3657,132 @@ impl TrantorApp {
         });
     }
 
+    /// Confirm moving duplicate copies to the Recycle Bin.
+    fn recycle_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut plan) = self.state.recycle_plan.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut decided = None;
+        egui::Window::new("Move copies to the Recycle Bin?")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                let shown = |i: &ListItem| i.path.display().to_string();
+                ui.label(RichText::new("Keep").strong());
+                ui.label(
+                    RichText::new(shown(&plan.keep)).color(Color32::from_rgb(0x05, 0x96, 0x69)),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Move to the Recycle Bin").strong());
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (item, on) in &mut plan.remove {
+                            ui.checkbox(on, shown(item));
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Right before moving, Trantor reads each file again and only moves \
+                         copies that are still byte-for-byte identical to the one you keep. \
+                         Files go to the Recycle Bin, so you can restore them.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                let (n, bytes) = plan.chosen();
+                ui.horizontal(|ui| {
+                    let label = format!(
+                        "Move {n} cop{} to the Recycle Bin ({})",
+                        if n == 1 { "y" } else { "ies" },
+                        human_size(bytes)
+                    );
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new(RichText::new(label).strong()))
+                        .clicked()
+                    {
+                        decided = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        decided = Some(false);
+                    }
+                });
+            });
+        match decided {
+            Some(true) => {
+                self.state.recycle_plan = Some(plan);
+                self.state.confirm_recycle();
+            }
+            Some(false) => self.state.recycle_plan = None,
+            None if !open => self.state.recycle_plan = None,
+            None => self.state.recycle_plan = Some(plan),
+        }
+    }
+
+    /// What the last move to the Recycle Bin did.
+    fn recycle_result_window(&mut self, ctx: &egui::Context) {
+        let Some(result) = self.state.recycle_result.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Duplicate copies")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                match &result {
+                    Ok(RecycleReport {
+                        recycled,
+                        freed_bytes,
+                        skipped,
+                    }) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Moved {recycled} cop{} to the Recycle Bin, freeing {} once it is emptied.",
+                                if *recycled == 1 { "y" } else { "ies" },
+                                human_size(*freed_bytes)
+                            ))
+                            .strong(),
+                        );
+                        if !skipped.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(format!("{} left where they are:", skipped.len()));
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for (p, why) in skipped {
+                                        let name = if p.as_os_str().is_empty() {
+                                            "A copy".to_owned()
+                                        } else {
+                                            p.display().to_string()
+                                        };
+                                        ui.label(format!("• {name}: {why}"));
+                                    }
+                                });
+                        }
+                    }
+                    Err(e) => {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
+                }
+                ui.add_space(6.0);
+                if ui.button("OK").clicked() {
+                    close = true;
+                }
+            });
+        if close || !open {
+            self.state.recycle_result = None;
+        }
+    }
+
     fn remove_dialog(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm_remove else {
             return;
@@ -3562,6 +3840,13 @@ impl eframe::App for TrantorApp {
         self.state.sync_matches();
         if self.state.ai_busy() {
             self.state.load_ai();
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        if matches!(self.state.recycle, RecycleStatus::Running { .. }) {
+            self.state.sync_recycle();
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        if matches!(self.state.hash, Some((_, HashLookup::Computing))) {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
 
@@ -3639,5 +3924,7 @@ impl eframe::App for TrantorApp {
             egui::StrokeKind::Inside,
         );
         self.remove_dialog(&ctx);
+        self.recycle_dialog(&ctx);
+        self.recycle_result_window(&ctx);
     }
 }

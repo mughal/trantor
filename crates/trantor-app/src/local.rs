@@ -20,7 +20,7 @@ use trantor_domain::{
     CancelToken, ErrorKind, JobKind, JobRecord, NewRoot, RootId, RootState, ScanRoot, SearchPage,
     SearchRequest, TrantorError, TrantorResult,
 };
-use trantor_storage::{DuplicatePage, HitSource, ListFilter, ListOrder, Store};
+use trantor_storage::{DuplicatePage, HashScope, HitSource, ListFilter, ListOrder, Store};
 
 /// How long a leased scan job stays ours without a renewal.
 const LEASE: Duration = Duration::from_secs(120);
@@ -68,6 +68,10 @@ struct Shared {
     wake_lock: Mutex<()>,
     wake: Condvar,
     owner: String,
+    /// Files whose hash is being calculated on request.
+    hashing: Mutex<Vec<trantor_domain::FileId>>,
+    /// Sending duplicate copies to the Recycle Bin, or its outcome.
+    recycle: Mutex<crate::RecycleStatus>,
     #[cfg(feature = "semantic")]
     semantic: Arc<crate::semantic::Engine>,
     /// Optional file-type model (downloaded on request).
@@ -187,6 +191,8 @@ impl LocalApp {
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
             owner: format!("trantor-{}", std::process::id()),
+            hashing: Mutex::new(Vec::new()),
+            recycle: Mutex::new(crate::RecycleStatus::Idle),
         });
         let worker = if options.background_indexer {
             recover_interrupted(&shared.store)?;
@@ -212,6 +218,12 @@ impl LocalApp {
             None
         };
         Ok(Self { shared, worker })
+    }
+
+    fn clear_recycle_status_force(&self) {
+        if let Ok(mut st) = self.shared.recycle.lock() {
+            *st = crate::RecycleStatus::Idle;
+        }
     }
 
     #[must_use]
@@ -379,7 +391,128 @@ fn run_type_checks(shared: &Shared) -> TrantorResult<u32> {
 
 fn run_hashing(shared: &Shared) -> TrantorResult<u32> {
     let stop = || shared.paused.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire);
-    Ok(crate::dupes::hash_batch(&shared.store, &stop)?.processed())
+    let scope = hash_scope(&shared.store);
+    Ok(crate::dupes::hash_batch_in(&shared.store, scope, &stop)?.processed())
+}
+
+fn hash_scope(store: &Store) -> HashScope {
+    if matches!(
+        store.setting(crate::dupes::HASH_EVERY_FILE_SETTING),
+        Ok(Some(_))
+    ) {
+        HashScope::Everything
+    } else {
+        HashScope::SameSizeOnly
+    }
+}
+
+/// A search result for a file found by its hash.
+fn hash_hit(f: trantor_domain::FileRecord) -> trantor_domain::SearchHit {
+    trantor_domain::SearchHit {
+        file_id: f.id,
+        detected_type: f.detected_type,
+        root_id: f.root_id,
+        file_name: f.path.file_name().map_or_else(
+            || f.display_path.clone(),
+            |n| n.to_string_lossy().into_owned(),
+        ),
+        path: f.path,
+        display_path: f.display_path,
+        modified_at: f.modified_at,
+        size_bytes: f.size_bytes,
+        state: f.state,
+        match_kind: trantor_domain::MatchKind::Hash,
+        score: 1.0,
+        chunk_id: None,
+        excerpt: None,
+        provenance: None,
+    }
+}
+
+/// Results of a search for a SHA-256 (or for another kind of hash, which
+/// Trantor does not keep: then an empty section that says so).
+fn hash_overview(
+    store: &Store,
+    query: &str,
+    roots: &[RootId],
+) -> TrantorResult<crate::SearchOverview> {
+    use crate::overview::{SectionSummary, TOP_FILES, count_hits, hit_languages};
+    let query = query.trim().to_owned();
+    let (hits, note, incomplete) = match crate::parse_sha256(&query) {
+        Some(hash) => {
+            let hits: Vec<_> = store
+                .files_with_hash(&hash, roots)?
+                .into_iter()
+                .map(hash_hit)
+                .collect();
+            let cov = store.hash_coverage(roots)?;
+            let note = (hits.is_empty() && cov.unhashed > 0).then(|| {
+                let lead = format!(
+                    "No file with this hash among the {} files whose hash is known. \
+                     {} more files have no hash yet",
+                    thousands(cov.hashed),
+                    thousands(cov.unhashed),
+                );
+                if hash_scope(store) == HashScope::Everything {
+                    format!("{lead}; they are being hashed now, so try again later.")
+                } else {
+                    format!(
+                        "{lead}. To include them, turn on \"Hash every file\" in Settings, Indexing."
+                    )
+                }
+            });
+            (hits, note, cov.unhashed > 0)
+        }
+        None => {
+            let kind = crate::other_hash_kind(&query).unwrap_or("other");
+            (
+                Vec::new(),
+                Some(format!(
+                    "This looks like an {kind} hash. Trantor keeps SHA-256 hashes (64 characters), \
+                     so it can only search for those."
+                )),
+                false,
+            )
+        }
+    };
+    let top = hits
+        .iter()
+        .take(TOP_FILES)
+        .map(|h| crate::TopFile {
+            hit: h.clone(),
+            times: None,
+        })
+        .collect();
+    Ok(crate::SearchOverview {
+        query,
+        sections: vec![SectionSummary {
+            section: crate::SearchSection::Hash,
+            counts: count_hits(&hits),
+            languages: hit_languages(&hits),
+            capped: false,
+            unavailable: note,
+            top,
+        }],
+        index_incomplete: incomplete,
+    })
+}
+
+/// 12,345.
+fn thousands(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::with_capacity(d.len() + d.len() / 3);
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A query that is a hash, not words to look for.
+fn is_hash_query(query: &str) -> bool {
+    crate::parse_sha256(query).is_some() || crate::other_hash_kind(query).is_some()
 }
 
 /// Storage filter for a root and dashboard category.
@@ -778,6 +911,170 @@ impl AppCommands for LocalApp {
         }))
     }
 
+    fn file_hash(&self, file: trantor_domain::FileId) -> TrantorResult<crate::HashLookup> {
+        use crate::HashLookup;
+        use trantor_domain::{FileState, HashState};
+        let store = &self.shared.store;
+        let rec = store.file(file)?;
+        if let HashState::Hashed(h) = &rec.content_hash {
+            return Ok(HashLookup::Known(h.clone()));
+        }
+        if self.shared.hashing.lock().is_ok_and(|h| h.contains(&file)) {
+            return Ok(HashLookup::Computing);
+        }
+        if store.hashable_file(file)?.is_none() {
+            let why = match rec.state {
+                FileState::Present if rec.size_bytes == 0 => "Empty file",
+                FileState::Present => {
+                    "Trantor does not open this file (for example a cloud-only file)"
+                }
+                FileState::Missing => "The file was not found in the last scan",
+                FileState::Offline => "Its drive is not connected",
+                FileState::Excluded => "The file is excluded from indexing",
+                FileState::Unreadable => "The file could not be read",
+            };
+            return Ok(HashLookup::Unavailable(why.to_owned()));
+        }
+        if let Some(reason) = store.hash_failure(file)? {
+            return Ok(HashLookup::Failed(reason));
+        }
+        Ok(HashLookup::NotYet)
+    }
+
+    fn compute_hash(&self, file: trantor_domain::FileId) -> TrantorResult<()> {
+        let Some(rec) = self.shared.store.hashable_file(file)? else {
+            return Err(TrantorError::new(
+                ErrorKind::InvalidInput,
+                "Trantor does not read this file",
+            ));
+        };
+        {
+            let mut busy = self
+                .shared
+                .hashing
+                .lock()
+                .map_err(|_| TrantorError::internal("hash list poisoned"))?;
+            if busy.contains(&file) {
+                return Ok(());
+            }
+            busy.push(file);
+        }
+        let shared = Arc::clone(&self.shared);
+        let spawned = std::thread::Builder::new()
+            .name("trantor-hash-one".into())
+            .spawn(move || {
+                let stop = || shared.shutdown.load(Ordering::Acquire);
+                let store = &shared.store;
+                match crate::dupes::hash_file(&rec, &stop) {
+                    Ok(Some(h)) => {
+                        let _ = store.save_hash(&rec, &h);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = store.mark_hash_failed(&rec, &e.message);
+                    }
+                }
+                if let Ok(mut busy) = shared.hashing.lock() {
+                    busy.retain(|f| *f != rec.id);
+                }
+            });
+        if let Err(e) = spawned {
+            if let Ok(mut busy) = self.shared.hashing.lock() {
+                busy.retain(|f| *f != file);
+            }
+            return Err(TrantorError::internal(format!("start hashing: {e}")));
+        }
+        Ok(())
+    }
+
+    fn hash_every_file(&self) -> bool {
+        hash_scope(&self.shared.store) == HashScope::Everything
+    }
+
+    fn set_hash_every_file(&self, on: bool) -> TrantorResult<()> {
+        self.shared
+            .store
+            .set_setting(crate::dupes::HASH_EVERY_FILE_SETTING, on.then_some("1"))?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    fn recycle_duplicates(
+        &self,
+        keep: trantor_domain::FileId,
+        remove: &[trantor_domain::FileId],
+    ) -> TrantorResult<()> {
+        use crate::RecycleStatus;
+        if remove.is_empty() {
+            return Err(TrantorError::new(
+                ErrorKind::InvalidInput,
+                "No copies were chosen",
+            ));
+        }
+        let total = u32::try_from(remove.len()).unwrap_or(u32::MAX);
+        {
+            let mut st = self
+                .shared
+                .recycle
+                .lock()
+                .map_err(|_| TrantorError::internal("recycle status poisoned"))?;
+            if matches!(*st, RecycleStatus::Running { .. }) {
+                return Err(TrantorError::new(
+                    ErrorKind::Busy,
+                    "Copies are already being moved to the Recycle Bin",
+                ));
+            }
+            *st = RecycleStatus::Running { done: 0, total };
+        }
+        let shared = Arc::clone(&self.shared);
+        let remove = remove.to_vec();
+        std::thread::Builder::new()
+            .name("trantor-recycle".into())
+            .spawn(move || {
+                let set = |s: RecycleStatus| {
+                    if let Ok(mut st) = shared.recycle.lock() {
+                        *st = s;
+                    }
+                };
+                let progress = |done: u32| set(RecycleStatus::Running { done, total });
+                let stop = || shared.shutdown.load(Ordering::Acquire);
+                let to_bin = |p: &Path| trash::delete(p).map_err(|e| e.to_string());
+                let out = crate::dupes::recycle_copies(
+                    &shared.store,
+                    keep,
+                    &remove,
+                    &to_bin,
+                    &progress,
+                    &stop,
+                );
+                set(match out {
+                    Ok(r) => RecycleStatus::Done(r),
+                    Err(e) => RecycleStatus::Failed(e.message),
+                });
+            })
+            .map_err(|e| {
+                self.clear_recycle_status_force();
+                TrantorError::internal(format!("start recycling: {e}"))
+            })?;
+        Ok(())
+    }
+
+    fn recycle_status(&self) -> crate::RecycleStatus {
+        self.shared
+            .recycle
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn clear_recycle_status(&self) {
+        if let Ok(mut st) = self.shared.recycle.lock()
+            && !matches!(*st, crate::RecycleStatus::Running { .. })
+        {
+            *st = crate::RecycleStatus::Idle;
+        }
+    }
+
     fn list_files(&self, request: &BrowseRequest) -> TrantorResult<BrowsePage> {
         check_limit(request.limit)?;
         let filter = filter_for(request.root, request.category);
@@ -877,6 +1174,9 @@ impl AppCommands for LocalApp {
         use crate::overview::{SectionSummary, request_for};
         use crate::{CategoryCounts, SearchSection};
         let store = &self.shared.store;
+        if is_hash_query(query) {
+            return hash_overview(store, query, roots);
+        }
         let req = request_for(query, roots);
         let counted = |source| {
             store.count_by_extension(&req, source).map(|rows| {
@@ -961,9 +1261,27 @@ impl AppCommands for LocalApp {
         use crate::SearchSection;
         use crate::overview::request_for;
         let store = &self.shared.store;
+        if section == SearchSection::Hash || is_hash_query(query) {
+            let hits: Vec<_> = match crate::parse_sha256(query) {
+                Some(hash) => store
+                    .files_with_hash(&hash, roots)?
+                    .into_iter()
+                    .map(hash_hit)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let page = SearchPage {
+                total: Some(hits.len() as u64),
+                hits,
+                mode_used: trantor_domain::SearchMode::Keyword,
+                index_incomplete: false,
+            };
+            return Ok(crate::overview::keep_category(page, category));
+        }
         let mut req = request_for(query, roots);
         let source = match section {
-            SearchSection::Names => HitSource::Names,
+            // A hash search returned above.
+            SearchSection::Names | SearchSection::Hash => HitSource::Names,
             SearchSection::Content => HitSource::Content,
             SearchSection::Meaning => {
                 #[cfg(feature = "semantic")]
