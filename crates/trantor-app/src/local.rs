@@ -20,13 +20,16 @@ use trantor_domain::{
     CancelToken, ErrorKind, JobKind, JobRecord, NewRoot, RootId, RootState, ScanRoot, SearchPage,
     SearchRequest, TrantorError, TrantorResult,
 };
-use trantor_storage::{DuplicatePage, ListFilter, ListOrder, Store};
+use trantor_storage::{DuplicatePage, HitSource, ListFilter, ListOrder, Store};
 
 /// How long a leased scan job stays ours without a renewal.
 const LEASE: Duration = Duration::from_secs(120);
 const RENEW_EVERY: Duration = Duration::from_secs(30);
 /// Priority of user-requested scans.
 const SCAN_PRIORITY: i32 = 10;
+/// Setting key remembering that the user paused indexing, so the next
+/// start is paused too (until Resume).
+pub const PAUSED_SETTING: &str = "indexing.paused";
 
 /// Options for [`LocalApp::open_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +163,7 @@ impl LocalApp {
                 crate::semantic::models_dir_for,
             ),
         ));
+        let start_paused = matches!(store.setting(PAUSED_SETTING), Ok(Some(_)));
         let shared = Arc::new(Shared {
             #[cfg(feature = "semantic")]
             semantic,
@@ -167,7 +171,7 @@ impl LocalApp {
             ai,
             store,
             walker,
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(start_paused),
             shutdown: AtomicBool::new(false),
             current: Mutex::new(None),
             progress: Mutex::new(Arc::new(ScanProgress::default())),
@@ -290,6 +294,12 @@ fn recover_interrupted(store: &Store) -> TrantorResult<()> {
 fn worker_loop(shared: &Shared) {
     while !shared.shutdown.load(Ordering::Acquire) {
         if shared.paused.load(Ordering::Acquire) {
+            // Paused means no indexing, but search by meaning should still
+            // work on what is indexed: load the chosen model (no embedding).
+            #[cfg(feature = "semantic")]
+            if let Err(e) = shared.semantic.ensure_loaded(&shared.store) {
+                set_error(shared, Some(e.to_string()));
+            }
             shared.sleep(Duration::from_millis(500));
             continue;
         }
@@ -367,6 +377,64 @@ fn filter_for(root: Option<RootId>, category: Option<FileCategory>) -> ListFilte
         }
     }
     filter
+}
+
+/// The "by meaning" section: counts of the best matches when a model is
+/// loaded, otherwise why it is not available.
+#[cfg_attr(not(feature = "semantic"), allow(unused_variables, unused_mut))]
+fn meaning_summary(shared: &Shared, req: &SearchRequest) -> crate::SectionSummary {
+    let mut out = crate::SectionSummary {
+        section: crate::SearchSection::Meaning,
+        counts: CategoryCounts::default(),
+        capped: false,
+        unavailable: Some("Search by meaning is not in this build".into()),
+    };
+    #[cfg(feature = "semantic")]
+    {
+        use crate::SemanticState;
+        match shared.semantic.meaning_only(&shared.store, req).map(|r| {
+            r.and_then(|p| {
+                let ranked = p.hits.len();
+                without_exact_text(&shared.store, req, p).map(|q| (ranked, q))
+            })
+        }) {
+            Some(Ok((ranked, page))) => {
+                out.capped = ranked as u64 >= u64::from(req.limit);
+                out.counts = crate::overview::count_hits(&page.hits);
+                out.unavailable = None;
+            }
+            Some(Err(e)) => {
+                out.unavailable = Some(format!("Search by meaning failed: {}", e.message))
+            }
+            None => {
+                out.unavailable = Some(
+                    match shared.semantic.status(&shared.store).state {
+                        SemanticState::Downloading { .. } => "The search model is downloading",
+                        SemanticState::Loading => "The search model is getting ready",
+                        SemanticState::Failed(_) => "Search by meaning has a problem; see Settings",
+                        _ => "Search by meaning is off; turn it on in Settings",
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Drop files that contain the exact words from a by-meaning page: the
+/// "close matches" section lists what the text section does not.
+#[cfg(feature = "semantic")]
+fn without_exact_text(
+    store: &Store,
+    req: &SearchRequest,
+    mut page: SearchPage,
+) -> TrantorResult<SearchPage> {
+    let exact = store.find_from(req, HitSource::Content, &[], &CancelToken::new())?;
+    let ids: std::collections::HashSet<_> = exact.hits.iter().map(|h| h.file_id).collect();
+    page.hits.retain(|h| !ids.contains(&h.file_id));
+    page.total = Some(page.hits.len() as u64);
+    Ok(page)
 }
 
 fn check_limit(limit: u32) -> TrantorResult<()> {
@@ -697,13 +765,93 @@ impl AppCommands for LocalApp {
     fn pause_indexing(&self) -> TrantorResult<()> {
         self.shared.paused.store(true, Ordering::Release);
         self.shared.cancel_current(None);
-        Ok(())
+        // Remembered, so closing and reopening keeps indexing paused.
+        self.shared.store.set_setting(PAUSED_SETTING, Some("1"))
     }
 
     fn resume_indexing(&self) -> TrantorResult<()> {
         self.shared.paused.store(false, Ordering::Release);
         self.shared.notify();
-        Ok(())
+        self.shared.store.set_setting(PAUSED_SETTING, None)
+    }
+
+    fn search_overview(
+        &self,
+        query: &str,
+        roots: &[RootId],
+    ) -> TrantorResult<crate::SearchOverview> {
+        use crate::overview::{SectionSummary, request_for};
+        use crate::{CategoryCounts, SearchSection};
+        let store = &self.shared.store;
+        let req = request_for(query, roots);
+        let counted = |source| {
+            store
+                .count_by_extension(&req, source)
+                .map(|rows| CategoryCounts::from_extension_counts(&rows))
+        };
+        let mut sections = vec![
+            SectionSummary {
+                section: SearchSection::Names,
+                counts: counted(HitSource::Names)?,
+                capped: false,
+                unavailable: None,
+            },
+            SectionSummary {
+                section: SearchSection::Content,
+                counts: counted(HitSource::Content)?,
+                capped: false,
+                unavailable: None,
+            },
+        ];
+        sections.push(meaning_summary(&self.shared, &req));
+        // Same coverage rule as ordinary search (scans, unread documents).
+        let mut probe = req.clone();
+        probe.limit = 1;
+        let incomplete = store.find(&probe, &CancelToken::new())?.index_incomplete;
+        Ok(crate::SearchOverview {
+            query: req.query.clone(),
+            sections,
+            index_incomplete: incomplete,
+        })
+    }
+
+    fn search_section(
+        &self,
+        query: &str,
+        roots: &[RootId],
+        section: crate::SearchSection,
+        category: Option<FileCategory>,
+    ) -> TrantorResult<SearchPage> {
+        use crate::SearchSection;
+        use crate::overview::request_for;
+        let store = &self.shared.store;
+        let mut req = request_for(query, roots);
+        let source = match section {
+            SearchSection::Names => HitSource::Names,
+            SearchSection::Content => HitSource::Content,
+            SearchSection::Meaning => {
+                #[cfg(feature = "semantic")]
+                if let Some(page) = self.shared.semantic.meaning_only(store, &req) {
+                    let page = without_exact_text(store, &req, page?)?;
+                    return Ok(crate::overview::keep_category(page, category));
+                }
+                return Ok(SearchPage {
+                    hits: Vec::new(),
+                    total: Some(0),
+                    mode_used: trantor_domain::SearchMode::Semantic,
+                    index_incomplete: false,
+                });
+            }
+        };
+        let mut exclude = Vec::new();
+        match category {
+            None => {}
+            Some(FileCategory::Others) => exclude = FileCategory::all_known_extensions(),
+            Some(c) => {
+                req.filters.extensions = c.extensions().iter().map(|e| (*e).to_owned()).collect();
+            }
+        }
+        store.find_from(&req, source, &exclude, &CancelToken::new())
     }
 
     fn is_paused(&self) -> bool {

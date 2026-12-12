@@ -30,6 +30,7 @@ pub use clock::{Clock, ManualClock};
 pub use content::{ContentCounts, ContentInfo, ContentMeta, ExtractOutcome, NewExtraction};
 pub use dupes::{DuplicatePage, DuplicateRow, HASHABLE_SKIP_REASONS};
 pub use files::{ScanSink, ScanTotals};
+pub use search::HitSource;
 pub use store::{Store, StoreOptions};
 pub use summaries::{ChunkMatch, StoredSummary, SummaryCounts, SummaryOutcome, SummaryScope};
 pub use trantor_domain::ports::{

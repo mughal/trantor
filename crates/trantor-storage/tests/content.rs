@@ -9,8 +9,8 @@ use trantor_domain::{
     Provenance, ScanRoot, SearchMode, SearchRequest,
 };
 use trantor_storage::{
-    ContentMeta, ExtractOutcome, FileRepository, NewExtraction, RootRepository, SearchRepository,
-    Store,
+    ContentMeta, ExtractOutcome, FileRepository, HitSource, NewExtraction, RootRepository,
+    SearchRepository, Store,
 };
 
 const EXTS: &[&str] = &["txt", "pdf", "docx", "xlsx"];
@@ -168,6 +168,82 @@ fn content_search_returns_excerpt_page_and_ranks_below_names() {
     let info = store.content_info(f.id).expect("info").expect("some");
     assert_eq!((info.meta.pages, info.chunks), (Some(2), 2));
     assert_eq!(store.file_chunks(f.id).expect("chunks").len(), 2);
+}
+
+#[test]
+fn sources_are_searched_separately_with_counts_per_extension() {
+    let (store, root) = scanned(&[
+        "budget 2024.xlsx",
+        "budget notes.txt",
+        "minutes.docx",
+        "misc/budget.zz",
+        "photo.jpg",
+    ]);
+    // The text file matches by name AND content; minutes.docx by content.
+    for (rel, text) in [
+        ("budget notes.txt", "The budget was approved."),
+        ("minutes.docx", "We discussed the budget overrun."),
+    ] {
+        let f = record(&store, &root, rel);
+        store
+            .save_extraction(&f, &extraction(vec![chunk(0, text, None)]))
+            .expect("save");
+    }
+    let req = SearchRequest::new("budget");
+    let cancel = CancelToken::new();
+    let names = store
+        .find_from(&req, HitSource::Names, &[], &cancel)
+        .expect("names");
+    assert_eq!(names.total, Some(3));
+    assert!(
+        names
+            .hits
+            .iter()
+            .all(|h| h.match_kind != MatchKind::Content)
+    );
+    let content = store
+        .find_from(&req, HitSource::Content, &[], &cancel)
+        .expect("content");
+    let mut found: Vec<_> = content.hits.iter().map(|h| h.file_name.clone()).collect();
+    found.sort();
+    assert_eq!(
+        found,
+        ["budget notes.txt", "minutes.docx"],
+        "name match kept"
+    );
+    assert!(content.hits.iter().all(|h| h.excerpt.is_some()));
+
+    let counts = store
+        .count_by_extension(&req, HitSource::Names)
+        .expect("counts");
+    assert_eq!(
+        counts,
+        [
+            (Some("txt".into()), 1),
+            (Some("xlsx".into()), 1),
+            (Some("zz".into()), 1)
+        ]
+    );
+    // Excluding known extensions leaves the "other" file only.
+    let other = store
+        .find_from(
+            &req,
+            HitSource::Names,
+            &["txt".into(), "xlsx".into()],
+            &cancel,
+        )
+        .expect("other");
+    assert_eq!(other.hits.len(), 1);
+    assert_eq!(other.hits[0].file_name, "budget.zz");
+    // A query without a word has no content hits.
+    let dots = SearchRequest::new("..");
+    assert_eq!(
+        store
+            .find_from(&dots, HitSource::Content, &[], &cancel)
+            .expect("dots")
+            .total,
+        Some(0)
+    );
 }
 
 #[test]

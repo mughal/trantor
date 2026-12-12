@@ -327,6 +327,193 @@ impl SearchRepository for Store {
     }
 }
 
+/// Which matches [`Store::find_from`] and [`Store::count_by_extension`]
+/// return. Unlike [`SearchRepository::find`], the two are independent: a
+/// file whose name and text both match appears in each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HitSource {
+    /// Every query word in the file name or its folder path (exact name
+    /// first, then name, then path-only).
+    Names,
+    /// Every query word in the document text (best BM25 chunk first).
+    Content,
+}
+
+/// Name-or-text hits of `q` as `(fid, tier, chunk_id, bm)` rows, with the
+/// parameters to bind, for one source.
+fn source_cte(q: &Query, source: HitSource) -> Option<(String, Vec<Value>)> {
+    match source {
+        HitSource::Names => {
+            let sql = format!(
+                "hits AS (SELECT f.id AS fid, {rank} AS tier, NULL AS chunk_id, 0.0 AS bm \
+                 FROM files f JOIN roots r ON r.id = f.root_id WHERE {filter} AND {name})",
+                rank = q.rank_sql,
+                filter = q.filter_sql,
+                name = q.name_sql,
+            );
+            let mut params = q.rank_params.clone();
+            params.extend(q.filter_params.iter().cloned());
+            params.extend(q.name_params.iter().cloned());
+            Some((sql, params))
+        }
+        HitSource::Content => {
+            let m = q.content_match.clone()?;
+            let sql = format!(
+                "fts_m AS MATERIALIZED (SELECT rowid AS cid, bm25(fts_chunks) AS bm \
+                 FROM fts_chunks WHERE fts_chunks MATCH ?), \
+                 hits AS (SELECT f.id AS fid, 2 AS tier, c.id AS chunk_id, min(m.bm) AS bm \
+                 FROM fts_m m JOIN chunks c ON c.id = m.cid \
+                 JOIN extraction_runs er ON er.id = c.extraction_run_id \
+                 JOIN files f ON f.id = er.file_id JOIN roots r ON r.id = f.root_id \
+                 WHERE {filter} GROUP BY f.id)",
+                filter = q.filter_sql
+            );
+            let mut params = vec![Value::Text(m)];
+            params.extend(q.filter_params.iter().cloned());
+            Some((sql, params))
+        }
+    }
+}
+
+/// Add "extension not in this list" to the shared filter (the "Others"
+/// file type). Files without an extension are kept.
+fn exclude_extensions_into(q: &mut Query, exclude: &[String]) {
+    if exclude.is_empty() {
+        return;
+    }
+    let marks = vec!["?"; exclude.len()].join(", ");
+    q.filter_sql
+        .push_str(&format!(" AND (f.ext IS NULL OR f.ext NOT IN ({marks}))"));
+    q.filter_params
+        .extend(exclude.iter().map(|e| Value::Text(e.to_lowercase())));
+}
+
+impl Store {
+    /// Matches of one [`HitSource`] only, honouring every request filter
+    /// plus `exclude_extensions`. `request.mode` is ignored. A query with
+    /// no word gives no content hits.
+    pub fn find_from(
+        &self,
+        request: &SearchRequest,
+        source: HitSource,
+        exclude_extensions: &[String],
+        cancel: &CancelToken,
+    ) -> TrantorResult<SearchPage> {
+        request.validate()?;
+        cancel.check()?;
+        let mut q = build(request)?;
+        exclude_extensions_into(&mut q, exclude_extensions);
+        let mode_used = match source {
+            HitSource::Names => SearchMode::Filename,
+            HitSource::Content => SearchMode::Keyword,
+        };
+        let Some((cte, cte_params)) = source_cte(&q, source) else {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                total: Some(0),
+                mode_used,
+                index_incomplete: false,
+            });
+        };
+        let (hits, total) = self.read(|conn| {
+            let sql = format!(
+                "WITH {cte} SELECT {FILE_COLUMNS}, f.name, h.tier, h.chunk_id \
+                 FROM hits h JOIN files f ON f.id = h.fid JOIN roots r ON r.id = f.root_id \
+                 ORDER BY h.tier, h.bm, length(f.name_key), f.rel_key, f.id LIMIT ? OFFSET ?"
+            );
+            let mut params = cte_params.clone();
+            params.push(Value::Integer(i64::from(request.limit)));
+            params.push(Value::Integer(i64::from(request.offset)));
+            let mut stmt = conn.prepare_cached(&sql).map_err(to_err)?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(params))
+                .map_err(to_err)?;
+            let mut hits = Vec::new();
+            while let Some(row) = rows.next().map_err(to_err)? {
+                let file = row_to_file(row)?;
+                let name: String = row.get(FILE_COLUMN_COUNT).map_err(to_err)?;
+                let tier: i64 = row.get(FILE_COLUMN_COUNT + 1).map_err(to_err)?;
+                let chunk: Option<i64> = row.get(FILE_COLUMN_COUNT + 2).map_err(to_err)?;
+                let (match_kind, score) = match (source, tier) {
+                    (HitSource::Content, _) => (MatchKind::Content, 0.55),
+                    (_, 0) => (MatchKind::ExactFilename, 1.0),
+                    (_, 1) => (MatchKind::Filename, 0.7),
+                    _ => (MatchKind::Path, 0.4),
+                };
+                hits.push(SearchHit {
+                    file_id: file.id,
+                    root_id: file.root_id,
+                    path: file.path,
+                    display_path: file.display_path,
+                    file_name: name,
+                    modified_at: file.modified_at,
+                    size_bytes: file.size_bytes,
+                    state: file.state,
+                    match_kind,
+                    score,
+                    chunk_id: chunk.map(ChunkId),
+                    excerpt: None,
+                    provenance: None,
+                });
+            }
+            cancel.check()?;
+            if source == HitSource::Content
+                && let Some(m) = q.content_match.as_deref()
+            {
+                for hit in hits.iter_mut().filter(|h| h.chunk_id.is_some()) {
+                    let (excerpt, provenance) = excerpt(conn, m, hit.chunk_id.map_or(0, |c| c.0))?;
+                    hit.excerpt = excerpt;
+                    hit.provenance = provenance;
+                }
+            }
+            let total: i64 = conn
+                .prepare_cached(&format!("WITH {cte} SELECT COUNT(*) FROM hits"))
+                .map_err(to_err)?
+                .query_row(rusqlite::params_from_iter(cte_params.iter()), |r| r.get(0))
+                .map_err(to_err)?;
+            Ok((hits, total))
+        })?;
+        Ok(SearchPage {
+            hits,
+            total: u64::try_from(total).ok(),
+            mode_used,
+            index_incomplete: false,
+        })
+    }
+
+    /// How many files of one [`HitSource`] match, per lowercase extension
+    /// (`None` = no extension), for every match rather than one page.
+    pub fn count_by_extension(
+        &self,
+        request: &SearchRequest,
+        source: HitSource,
+    ) -> TrantorResult<Vec<(Option<String>, u64)>> {
+        request.validate()?;
+        let q = build(request)?;
+        let Some((cte, params)) = source_cte(&q, source) else {
+            return Ok(Vec::new());
+        };
+        self.read(|conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "WITH {cte} SELECT f.ext, COUNT(*) FROM hits h JOIN files f ON f.id = h.fid \
+                     GROUP BY f.ext ORDER BY f.ext"
+                ))
+                .map_err(to_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(to_err)?;
+            rows.map(|r| {
+                r.map(|(e, n)| (e, u64::try_from(n).unwrap_or(0)))
+                    .map_err(to_err)
+            })
+            .collect()
+        })
+    }
+}
+
 /// Extensions the content extractor reads, as an SQL list (kept in step
 /// with `trantor_extract::SUPPORTED_EXTENSIONS`; storage does not depend
 /// on the extractor crate).

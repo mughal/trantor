@@ -1,0 +1,242 @@
+//! Search results grouped the way the desktop's search panel shows them:
+//! file-name matches, exact words found inside documents, and close
+//! matches by meaning, each broken down by file type.
+//!
+//! [`crate::AppCommands::search_overview`] gives the counts (cheap: no file
+//! rows), [`crate::AppCommands::search_section`] the files of one section
+//! and type when the user opens it.
+
+use crate::browse::{CategoryCounts, FileCategory};
+use trantor_domain::{MatchKind, RootId, SearchHit, SearchPage, SearchRequest};
+
+/// One group of results in the search panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchSection {
+    /// Every word in the file name (or its folder path).
+    Names,
+    /// Every word found, as written, inside the document text.
+    Content,
+    /// Similar meaning without the exact words (needs the optional search
+    /// model). Files already in [`Self::Content`] are left out.
+    Meaning,
+}
+
+impl SearchSection {
+    pub const ALL: [Self; 3] = [Self::Names, Self::Content, Self::Meaning];
+
+    /// Heading in the search panel.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Names => "File name matches",
+            Self::Content => "Exact words inside files",
+            Self::Meaning => "Close matches by meaning (without the exact words)",
+        }
+    }
+
+    /// Short name for a tab ("Names", "Text", "Meaning").
+    #[must_use]
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::Names => "Names",
+            Self::Content => "Text",
+            Self::Meaning => "Meaning",
+        }
+    }
+
+    /// Which section a hit of the combined search belongs to.
+    #[must_use]
+    pub const fn of_match(kind: MatchKind) -> Self {
+        match kind {
+            MatchKind::ExactFilename | MatchKind::Filename | MatchKind::Path => Self::Names,
+            MatchKind::Content | MatchKind::Summary => Self::Content,
+            MatchKind::Semantic => Self::Meaning,
+        }
+    }
+}
+
+/// Counts of one section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionSummary {
+    pub section: SearchSection,
+    /// Matching files per type.
+    pub counts: CategoryCounts,
+    /// True when only the best [`SearchRequest::MAX_LIMIT`] matches were
+    /// counted (search by meaning ranks, it does not count everything).
+    pub capped: bool,
+    /// Why this section could not be searched ("Search by meaning is off"),
+    /// so the panel can say so instead of showing zero.
+    pub unavailable: Option<String>,
+}
+
+impl SectionSummary {
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.counts.total()
+    }
+}
+
+/// The three sections for one query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOverview {
+    pub query: String,
+    pub sections: Vec<SectionSummary>,
+    /// Folders are still being scanned or documents read: more may appear.
+    pub index_incomplete: bool,
+}
+
+impl SearchOverview {
+    #[must_use]
+    pub fn section(&self, s: SearchSection) -> Option<&SectionSummary> {
+        self.sections.iter().find(|x| x.section == s)
+    }
+
+    /// Files across sections (a file in two sections counts twice).
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.sections.iter().map(SectionSummary::total).sum()
+    }
+}
+
+/// A search request for `query` within `roots` (empty = all), the most
+/// rows a request may ask for.
+#[must_use]
+pub fn request_for(query: &str, roots: &[RootId]) -> SearchRequest {
+    let mut req = SearchRequest::new(query.trim());
+    req.limit = SearchRequest::MAX_LIMIT;
+    req.filters.roots = roots.to_vec();
+    req
+}
+
+fn category_of(h: &SearchHit) -> FileCategory {
+    let ext = h
+        .file_name
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, e)| e.to_lowercase());
+    FileCategory::of_extension(ext.as_deref())
+}
+
+/// Count hits of one page per type.
+#[must_use]
+pub fn count_hits(hits: &[SearchHit]) -> CategoryCounts {
+    let mut c = CategoryCounts::default();
+    for h in hits {
+        c.add(category_of(h), 1);
+    }
+    c
+}
+
+/// Keep only hits of one type (`None` keeps all).
+#[must_use]
+pub fn keep_category(mut page: SearchPage, category: Option<FileCategory>) -> SearchPage {
+    if let Some(c) = category {
+        page.hits.retain(|h| category_of(h) == c);
+        page.total = Some(page.hits.len() as u64);
+    }
+    page
+}
+
+/// Group one combined search page into sections (implementations without
+/// per-section search, such as the mock).
+#[must_use]
+pub fn from_combined(
+    query: &str,
+    page: &SearchPage,
+    meaning_unavailable: Option<String>,
+) -> SearchOverview {
+    let capped = page.total.unwrap_or(0) > page.hits.len() as u64;
+    let sections = SearchSection::ALL
+        .into_iter()
+        .map(|s| {
+            let hits: Vec<SearchHit> = page
+                .hits
+                .iter()
+                .filter(|h| SearchSection::of_match(h.match_kind) == s)
+                .cloned()
+                .collect();
+            SectionSummary {
+                section: s,
+                counts: count_hits(&hits),
+                capped,
+                unavailable: if s == SearchSection::Meaning {
+                    meaning_unavailable.clone()
+                } else {
+                    None
+                },
+            }
+        })
+        .collect();
+    SearchOverview {
+        query: query.trim().to_owned(),
+        sections,
+        index_incomplete: page.index_incomplete,
+    }
+}
+
+/// Only the hits of one section from a combined page.
+#[must_use]
+pub fn section_of(mut page: SearchPage, section: SearchSection) -> SearchPage {
+    page.hits
+        .retain(|h| SearchSection::of_match(h.match_kind) == section);
+    page.total = Some(page.hits.len() as u64);
+    page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppCommands, MockApp};
+
+    #[test]
+    fn mock_overview_groups_names_by_type() {
+        let app = MockApp::with_sample_data();
+        let o = app.search_overview("budget", &[]).expect("overview");
+        assert_eq!(o.query, "budget");
+        let names = o.section(SearchSection::Names).expect("names");
+        assert_eq!(names.counts.sheets, 2, "missing file not counted");
+        assert_eq!(names.total(), 2);
+        assert_eq!(o.section(SearchSection::Content).expect("c").total(), 0);
+        let meaning = o.section(SearchSection::Meaning).expect("m");
+        assert!(meaning.unavailable.is_some(), "mock has no semantic search");
+    }
+
+    #[test]
+    fn mock_section_lists_one_type() {
+        let app = MockApp::with_sample_data();
+        let sheets = app
+            .search_section(
+                "budget",
+                &[],
+                SearchSection::Names,
+                Some(FileCategory::Sheets),
+            )
+            .expect("sheets");
+        assert_eq!(sheets.hits.len(), 2);
+        let docs = app
+            .search_section(
+                "budget",
+                &[],
+                SearchSection::Names,
+                Some(FileCategory::Docs),
+            )
+            .expect("docs");
+        assert!(docs.hits.is_empty());
+    }
+
+    #[test]
+    fn match_kinds_map_to_sections() {
+        assert_eq!(
+            SearchSection::of_match(MatchKind::Path),
+            SearchSection::Names
+        );
+        assert_eq!(
+            SearchSection::of_match(MatchKind::Summary),
+            SearchSection::Content
+        );
+        assert_eq!(
+            SearchSection::of_match(MatchKind::Semantic),
+            SearchSection::Meaning
+        );
+    }
+}

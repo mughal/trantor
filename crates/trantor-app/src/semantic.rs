@@ -96,7 +96,7 @@ impl Engine {
         let model = catalog::default_model();
         if choice.is_none()
             && !matches!(store.setting(DISABLED), Ok(Some(_)))
-            && trantor_embed::download::is_installed(&models_dir, model)
+            && trantor_embed::download::is_on_disk(&models_dir, model)
         {
             choice = Some(ModelChoice::Builtin {
                 id: model.id.to_owned(),
@@ -153,6 +153,7 @@ impl Engine {
             pending: 0,
             current_file: None,
             offer: false,
+            installed: trantor_embed::download::is_on_disk(&self.models_dir, model),
         };
         if !trantor_storage::vectors_available() {
             st.state = SemanticState::Unavailable;
@@ -186,7 +187,9 @@ impl Engine {
         } else if inner.choice.is_some() {
             st.state = SemanticState::Loading;
         } else {
-            st.offer = !matches!(store.setting(OFFER_DISMISSED), Ok(Some(_)));
+            // Nothing to offer when the model is already here: Settings
+            // turns it on without a download.
+            st.offer = !st.installed && !matches!(store.setting(OFFER_DISMISSED), Ok(Some(_)));
         }
         st
     }
@@ -219,6 +222,18 @@ impl Engine {
             return Ok(());
         }
         let model = catalog::default_model();
+        if trantor_embed::download::is_installed(&self.models_dir, model) {
+            // Already here: use it, no network.
+            self.downloading.store(false, Ordering::Release);
+            let mut i = self.inner()?;
+            i.choice = Some(ModelChoice::Builtin {
+                id: model.id.to_owned(),
+            });
+            i.unsaved = true;
+            i.loaded = None;
+            i.failed = None;
+            return Ok(());
+        }
         self.dl_done.store(0, Ordering::Relaxed);
         self.dl_total
             .store(model.download_size(), Ordering::Relaxed);
@@ -335,6 +350,15 @@ impl Engine {
             return Ok(None);
         }
         let result = (|| {
+            if let ModelChoice::Builtin { id } = &choice
+                && let Some(m) = catalog::MODELS.iter().find(|m| m.id == id)
+                && !trantor_embed::download::is_installed(&self.models_dir, m)
+                && trantor_embed::download::partial_is_complete(&self.models_dir, m)
+            {
+                // Downloaded earlier but never checked and moved into place
+                // (closed at the last moment): finish from disk.
+                trantor_embed::download::finish_from_disk(&self.models_dir, m)?;
+            }
             let cfg = ModelConfig::load_dir(&self.folder_for(&choice)?)?;
             let min_similarity = cfg.min_similarity;
             let (id, version) = cfg.namespace_key();
@@ -361,6 +385,20 @@ impl Engine {
                 Ok(None)
             }
         }
+    }
+
+    /// Matches by meaning only, or `None` while no model is loaded.
+    pub fn meaning_only(
+        &self,
+        store: &Store,
+        request: &SearchRequest,
+    ) -> Option<TrantorResult<SearchPage>> {
+        self.loaded()?;
+        let mut req = request.clone();
+        req.mode = SearchMode::Semantic;
+        Some(self.search(store, &req, &|_| {
+            Err(TrantorError::internal("keyword search not expected here"))
+        }))
     }
 
     /// Hybrid or semantic search. `keyword` runs the keyword search for a

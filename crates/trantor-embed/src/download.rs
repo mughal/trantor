@@ -38,7 +38,7 @@ pub fn download(
         return Ok(dest);
     }
     // Partial files are kept, so pressing Download again resumes.
-    let tmp = models_dir.join(format!(".{}.partial", model.id));
+    let tmp = partial_dir(models_dir, model);
     std::fs::create_dir_all(&tmp)?;
     let total = model.download_size();
     let mut done = 0u64;
@@ -57,6 +57,55 @@ pub fn download(
             progress(before + got, total);
         })?;
         done = before + std::fs::metadata(&path)?.len();
+    }
+    install_verified(models_dir, model, &tmp)
+}
+
+/// Folder holding an unfinished download of `model`.
+fn partial_dir(models_dir: &Path, model: &BuiltinModel) -> PathBuf {
+    models_dir.join(format!(".{}.partial", model.id))
+}
+
+/// True when every file of an earlier download is on disk at its full
+/// size but was never checked and moved into place (the app closed at the
+/// last moment). [`finish_from_disk`] completes it without the network.
+#[must_use]
+pub fn partial_is_complete(models_dir: &Path, model: &BuiltinModel) -> bool {
+    let tmp = partial_dir(models_dir, model);
+    model.files.iter().all(|f| {
+        std::fs::metadata(tmp.join(f.name)).is_ok_and(|m| m.is_file() && m.len() == f.size)
+    })
+}
+
+/// Whether the model can be used without downloading anything: installed,
+/// or fully downloaded and only waiting for its checksum check.
+#[must_use]
+pub fn is_on_disk(models_dir: &Path, model: &BuiltinModel) -> bool {
+    is_installed(models_dir, model) || partial_is_complete(models_dir, model)
+}
+
+/// Install a complete earlier download from disk: check each file against
+/// its pinned digest and move the folder into place. Never touches the
+/// network. Returns the model folder.
+pub fn finish_from_disk(models_dir: &Path, model: &BuiltinModel) -> TrantorResult<PathBuf> {
+    if is_installed(models_dir, model) {
+        return Ok(model_dir(models_dir, model));
+    }
+    if !partial_is_complete(models_dir, model) {
+        return Err(TrantorError::new(
+            ErrorKind::NotFound,
+            format!("{} is not fully downloaded", model.display_name),
+        ));
+    }
+    install_verified(models_dir, model, &partial_dir(models_dir, model))
+}
+
+/// Check every file in `tmp` against its digest, write the model's
+/// configuration and rename `tmp` to the model folder.
+fn install_verified(models_dir: &Path, model: &BuiltinModel, tmp: &Path) -> TrantorResult<PathBuf> {
+    let dest = model_dir(models_dir, model);
+    for f in model.files {
+        let path = tmp.join(f.name);
         // SHA-256 is computed from the finished file (a resumed download
         // has no single stream to hash).
         let mut hasher = Sha256::new();
@@ -78,7 +127,7 @@ pub fn download(
             }
         };
         if !ok {
-            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(tmp);
             return Err(TrantorError::new(
                 ErrorKind::InvalidInput,
                 format!("{} failed its checksum; nothing was installed", f.name),
@@ -91,7 +140,7 @@ pub fn download(
     if dest.exists() {
         std::fs::remove_dir_all(&dest)?;
     }
-    std::fs::rename(&tmp, &dest)?;
+    std::fs::rename(tmp, &dest)?;
     Ok(dest)
 }
 
@@ -260,6 +309,32 @@ mod tests {
         )
         .expect("download");
         assert_eq!(std::fs::read(&path).expect("read"), body);
+    }
+
+    #[test]
+    fn partial_download_needs_every_byte_before_it_counts() {
+        let d = tempfile::tempdir().expect("dir");
+        let model = crate::catalog::default_model();
+        assert!(!is_on_disk(d.path(), model));
+        let tmp = partial_dir(d.path(), model);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        for f in model.files {
+            std::fs::write(tmp.join(f.name), b"short").expect("write");
+        }
+        assert!(!partial_is_complete(d.path(), model), "sizes differ");
+        let err = finish_from_disk(d.path(), model).expect_err("incomplete");
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        // Full-size files with the wrong bytes fail the checksum and are
+        // removed, so the next attempt starts clean.
+        for f in model.files {
+            let file = std::fs::File::create(tmp.join(f.name)).expect("create");
+            file.set_len(f.size).expect("size");
+        }
+        assert!(partial_is_complete(d.path(), model));
+        assert!(is_on_disk(d.path(), model));
+        assert!(finish_from_disk(d.path(), model).is_err());
+        assert!(!tmp.exists());
+        assert!(!is_installed(d.path(), model));
     }
 
     #[test]

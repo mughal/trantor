@@ -27,6 +27,32 @@ pub fn open(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not open {}: {e}", path.display()))
 }
 
+/// Whether this system can show an "Open with" app chooser.
+pub const CAN_OPEN_WITH: bool = cfg!(windows);
+
+/// Let the user choose the app that opens a file (Windows "Open with").
+pub fn open_with(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("{} is not there any more", path.display()));
+    }
+    if !CAN_OPEN_WITH {
+        return open(path);
+    }
+    let mut cmd = Command::new("rundll32.exe");
+    // rundll32 reads its own command line: the path goes unquoted after the
+    // entry point, so it must not be quoted as a separate argument.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut arg = std::ffi::OsString::from("shell32.dll,OpenAs_RunDLL ");
+        arg.push(path.as_os_str());
+        cmd.raw_arg(arg);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not show Open with: {e}"))
+}
+
 /// Show a file selected in its folder (Explorer `/select`).
 pub fn reveal(path: &Path) -> Result<(), String> {
     if cfg!(windows) {

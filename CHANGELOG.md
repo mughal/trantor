@@ -5,6 +5,30 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+### Added
+- Search is now its own panel that works like a chat. Type in the box at
+  the bottom (Enter searches, Shift+Enter adds a line; Ctrl+Enter asks the
+  AI when one is set up). Each search is answered with a dashboard of
+  cards in three groups: file name matches, exact words inside files, and
+  close matches by meaning without the exact words, each split by file
+  type. Clicking a card opens a tab with those files and a preview pane;
+  tabs stay open until closed. Right-clicking a file offers Open (with the
+  app for its type), Open with… (Windows), Show in Explorer, Open
+  containing folder and Copy path.
+- `AppCommands::search_overview` and `search_section`, backed by
+  `Store::count_by_extension` and `Store::find_from`, which count and list
+  name and text matches separately (a file can be in both).
+
+### Changed
+- A pause of indexing is remembered: Trantor opens paused, says so in a
+  banner and the status bar, and offers Resume. Search, including search by
+  meaning, keeps working on what is already indexed while paused.
+- A search model already on this computer is never downloaded again: an
+  earlier download whose files are complete but were not yet checked and
+  moved into place is finished from disk, Settings offers "Turn on" instead
+  of "Download" when the model is there, and the download offer is not
+  shown.
+
 ## [0.0.5] — 2026-12-08
 
 ### Changed

@@ -14,6 +14,7 @@ pub mod dupes;
 pub mod facts;
 pub mod local;
 pub mod mock;
+pub mod overview;
 pub mod paths;
 pub mod scan;
 #[cfg(feature = "semantic")]
@@ -27,6 +28,7 @@ pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCat
 pub use dupes::{DuplicateCounts, DuplicateStat};
 pub use local::{LocalApp, LocalOptions};
 pub use mock::MockApp;
+pub use overview::{SearchOverview, SearchSection, SectionSummary};
 pub use suggest::{FolderSuggestion, suggested_folders};
 pub use trantor_storage::DuplicatePage;
 
@@ -126,6 +128,9 @@ pub struct SemanticStatus {
     /// now": the UI should show the [`semantic_copy`] offer (first run,
     /// then a gentle banner until dismissed).
     pub offer: bool,
+    /// The built-in model is already on this computer (an earlier download
+    /// or copied in), so turning search by meaning on downloads nothing.
+    pub installed: bool,
 }
 
 /// User-facing wording about semantic search, shared by the desktop and
@@ -144,6 +149,7 @@ and nothing about you is sent.";
     pub const WHY_SEPARATE: &str = "It is a separate download so the Trantor app \
 stays small and you choose whether you want it.";
     pub const DOWNLOAD_BUTTON: &str = "Download search model (134 MB)";
+    pub const TURN_ON_BUTTON: &str = "Turn on search by meaning (model already downloaded)";
     pub const NOT_NOW_BUTTON: &str = "Not now";
     pub const OWN_MODEL: &str = "Advanced: use your own ONNX embedding model folder \
 (model.onnx and tokenizer.json).";
@@ -179,6 +185,31 @@ pub trait AppCommands: Send + Sync {
     /// category, copies of each set adjacent, largest files first.
     fn list_duplicates(&self, request: &BrowseRequest) -> TrantorResult<DuplicatePage>;
     fn index_health(&self) -> TrantorResult<IndexHealth>;
+    /// How many files match `query` as a file name, as exact words inside
+    /// documents, and by meaning, per file type, within `roots` (empty =
+    /// all). The default groups one combined [`Self::search`].
+    fn search_overview(&self, query: &str, roots: &[RootId]) -> TrantorResult<SearchOverview> {
+        let page = self.search(&overview::request_for(query, roots))?;
+        let meaning = (self.semantic_status().state != SemanticState::Ready)
+            .then(|| "Search by meaning is off".to_owned());
+        Ok(overview::from_combined(query, &page, meaning))
+    }
+    /// The files of one section of [`Self::search_overview`], of one type
+    /// (`None` = every type), best first, at most
+    /// [`SearchRequest::MAX_LIMIT`].
+    fn search_section(
+        &self,
+        query: &str,
+        roots: &[RootId],
+        section: SearchSection,
+        category: Option<FileCategory>,
+    ) -> TrantorResult<SearchPage> {
+        let page = self.search(&overview::request_for(query, roots))?;
+        Ok(overview::keep_category(
+            overview::section_of(page, section),
+            category,
+        ))
+    }
     fn pause_indexing(&self) -> TrantorResult<()>;
     fn resume_indexing(&self) -> TrantorResult<()>;
     fn is_paused(&self) -> bool;

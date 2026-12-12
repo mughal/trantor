@@ -368,6 +368,18 @@ fn semantic_search_finds_meaning_with_own_model_folder() {
     req.mode = SearchMode::Keyword;
     assert!(app.search(&req).expect("kw").hits.is_empty());
 
+    // The search panel: "water valve" is only a close match by meaning;
+    // "reservoir" is an exact-words match, so it is not repeated there.
+    use trantor_app::SearchSection;
+    let o = app.search_overview("water valve", &[]).expect("overview");
+    let meaning = o.section(SearchSection::Meaning).expect("meaning");
+    assert!(meaning.unavailable.is_none());
+    assert!(meaning.total() >= 1);
+    let close = app
+        .search_section("reservoir", &[], SearchSection::Meaning, None)
+        .expect("close");
+    assert!(close.hits.iter().all(|h| h.file_name != "night_report.txt"));
+
     app.disable_semantic().expect("off");
     assert_eq!(app.semantic_status().state, SemanticState::Off);
     req.mode = SearchMode::Hybrid;
@@ -418,11 +430,115 @@ fn model_already_on_disk_is_used_without_asking() {
         let app = app(data.path(), true);
         let s = app.semantic_status();
         assert_eq!(s.state, SemanticState::Off);
-        assert!(s.offer);
+        assert!(s.installed, "the model on disk is reported");
+        assert!(!s.offer, "no download offer while the model is on disk");
         // Asking for the download again reuses the files on disk.
         app.download_semantic_model().expect("download");
         wait_ready(&app);
     }
     let app = app(data.path(), true);
     wait_ready(&app);
+}
+
+#[test]
+fn paused_indexing_is_remembered_across_restarts() {
+    let files = tree();
+    let data = tempfile::tempdir().expect("data");
+    {
+        let app = app(data.path(), true);
+        assert!(!app.is_paused());
+        app.pause_indexing().expect("pause");
+    }
+    {
+        let app = app(data.path(), true);
+        assert!(app.is_paused(), "starts paused after a paused close");
+        let root = app.add_root(files.path()).expect("add");
+        app.request_rescan(root.id).expect("rescan");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(app.index_health().expect("h").files_known, 0);
+        app.resume_indexing().expect("resume");
+        assert!(wait_for(&app, |a| a
+            .index_health()
+            .is_ok_and(|h| h.files_known == 7)));
+    }
+    let app = app(data.path(), true);
+    assert!(!app.is_paused(), "Resume is remembered too");
+}
+
+#[test]
+fn search_overview_splits_names_text_and_types() {
+    use trantor_app::SearchSection;
+    let files = tempfile::tempdir().expect("files");
+    for (rel, text) in [
+        ("budget 2025.xlsx", "x"),
+        ("budget plan.txt", "The budget plan for the year."),
+        ("minutes.txt", "We went over the budget."),
+        ("photo budget.jpg", "x"),
+        ("other.txt", "Nothing here."),
+    ] {
+        std::fs::write(files.path().join(rel), text).expect("write");
+    }
+    let data = tempfile::tempdir().expect("data");
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("add");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false, &|_| {})
+        .expect("extract");
+
+    let o = app.search_overview("budget", &[]).expect("overview");
+    let names = o.section(SearchSection::Names).expect("names");
+    assert_eq!(
+        (names.counts.sheets, names.counts.docs, names.counts.images),
+        (1, 1, 1)
+    );
+    let text = o.section(SearchSection::Content).expect("text");
+    assert_eq!(text.counts.docs, 2, "name match also listed under text");
+    let meaning = o.section(SearchSection::Meaning).expect("meaning");
+    assert!(meaning.unavailable.is_some(), "no model chosen");
+    assert!(!o.index_incomplete);
+
+    let docs = app
+        .search_section(
+            "budget",
+            &[],
+            SearchSection::Content,
+            Some(FileCategory::Docs),
+        )
+        .expect("docs");
+    let mut found: Vec<_> = docs.hits.iter().map(|h| h.file_name.as_str()).collect();
+    found.sort_unstable();
+    assert_eq!(found, ["budget plan.txt", "minutes.txt"]);
+    assert!(docs.hits.iter().all(|h| h.excerpt.is_some()));
+    let images = app
+        .search_section(
+            "budget",
+            &[],
+            SearchSection::Names,
+            Some(FileCategory::Images),
+        )
+        .expect("images");
+    assert_eq!(images.hits.len(), 1);
+    assert!(
+        app.search_section("budget", &[], SearchSection::Meaning, None)
+            .expect("meaning")
+            .hits
+            .is_empty()
+    );
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn search_by_meaning_loads_while_indexing_is_paused() {
+    use trantor_app::SemanticState;
+    let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-embed-model");
+    let data = tempfile::tempdir().expect("data");
+    {
+        let app = app(data.path(), false);
+        app.use_semantic_model_folder(&model).expect("model");
+        app.pause_indexing().expect("pause");
+    }
+    let app = app(data.path(), true);
+    assert!(app.is_paused());
+    assert!(wait_for(&app, |a| a.semantic_status().state == SemanticState::Ready));
 }

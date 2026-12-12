@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
     AiAnswerState, AiConfig, AiStatus, AiTest, AppCommands, BrowseOrder, BrowseRequest,
-    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, IndexHealth, SemanticState,
-    SemanticStatus, semantic_copy, suggested_folders,
+    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, IndexHealth, SearchOverview,
+    SearchSection, SemanticState, SemanticStatus, semantic_copy, suggested_folders,
 };
 use trantor_domain::{
     FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
-    SearchRequest, Timestamp,
+    Timestamp,
 };
 
 /// "12 of 134 MB" (or "12 MB" while the size is unknown).
@@ -65,8 +65,12 @@ pub enum View {
     Dashboard,
     /// All files of one type.
     Category(FileCategory),
-    /// Results of the search box.
+    /// The search panel: a conversation of searches typed in the composer
+    /// at the bottom, each answered with result cards per section and type.
     Search,
+    /// A result tab opened from a card: the files of one section and type,
+    /// with a preview pane. Holds the tab's id.
+    Results(u32),
     /// Files that have byte-identical copies, grouped by copy set: of one
     /// type, or of every type (`None`).
     Duplicates(Option<FileCategory>),
@@ -76,7 +80,10 @@ impl View {
     /// Views that show a file list with a preview pane.
     #[must_use]
     pub const fn is_list(self) -> bool {
-        matches!(self, Self::Category(_) | Self::Search | Self::Duplicates(_))
+        matches!(
+            self,
+            Self::Category(_) | Self::Results(_) | Self::Duplicates(_)
+        )
     }
 }
 
@@ -186,6 +193,50 @@ fn relative_to_root(path: &std::path::Path, root: RootId, roots: &[ScanRoot]) ->
     )
 }
 
+/// One search in the search panel and what it found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn {
+    pub query: String,
+    /// Folder searched (`None` = all folders), named for the reply.
+    pub root: Option<RootId>,
+    pub scope: String,
+    /// Counts per section and type, or why the search failed.
+    pub result: Result<SearchOverview, String>,
+    /// "Ask AI" was pressed for this question.
+    pub asked_ai: bool,
+}
+
+/// A tab opened from a result card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultTab {
+    pub id: u32,
+    pub query: String,
+    pub root: Option<RootId>,
+    pub section: SearchSection,
+    /// `None` = every type of the section.
+    pub category: Option<FileCategory>,
+    /// Selected row, kept while another tab is shown.
+    pub selected: Option<usize>,
+}
+
+impl ResultTab {
+    /// "budget · Names · Sheets".
+    #[must_use]
+    pub fn title(&self) -> String {
+        let q: String = self.query.chars().take(24).collect();
+        let q = if q.len() < self.query.len() {
+            format!("{q}…")
+        } else {
+            q
+        };
+        format!(
+            "{q} · {} · {}",
+            self.section.short(),
+            self.category.map_or("All", FileCategory::label)
+        )
+    }
+}
+
 /// A folder offered on the setup screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupChoice {
@@ -251,6 +302,11 @@ pub struct DesktopState<A: AppCommands> {
     pub ai_editing: bool,
     /// AI summary of the selected file (file, summary if any).
     pub summary: Option<(FileId, Option<FileSummary>)>,
+    /// Searches made in the search panel this session, oldest first.
+    pub chat: Vec<ChatTurn>,
+    /// Result tabs opened from cards, in tab-strip order.
+    pub tabs: Vec<ResultTab>,
+    next_tab: u32,
 }
 
 impl<A: AppCommands> DesktopState<A> {
@@ -305,6 +361,9 @@ impl<A: AppCommands> DesktopState<A> {
             ai_tested: None,
             ai_editing: false,
             summary: None,
+            chat: Vec::new(),
+            tabs: Vec::new(),
+            next_tab: 1,
         };
         s.refresh();
         if s.roots.is_empty() {
@@ -519,8 +578,8 @@ impl<A: AppCommands> DesktopState<A> {
         self.load_ai();
     }
 
-    /// "Ask AI" with the text in the search box. Also runs the ordinary
-    /// search so the result list shows the files found.
+    /// "Ask AI" with the text in the composer. Also searches, so the
+    /// conversation shows the files found next to the answer.
     pub fn ask_ai(&mut self) {
         let q = self.query.trim().to_owned();
         if q.is_empty() {
@@ -531,6 +590,9 @@ impl<A: AppCommands> DesktopState<A> {
         let roots: Vec<RootId> = self.root_filter.into_iter().collect();
         self.report(self.app.ask_ai(&q, &roots));
         self.run_search();
+        if let Some(t) = self.chat.last_mut() {
+            t.asked_ai = true;
+        }
         self.load_ai();
     }
 
@@ -670,7 +732,8 @@ impl<A: AppCommands> DesktopState<A> {
             View::Setup => {}
             View::Dashboard => self.load_recent(),
             View::Category(c) => self.load_category(c),
-            View::Search => self.load_search(),
+            View::Search => {}
+            View::Results(id) => self.load_tab(id),
             View::Duplicates(c) => self.load_duplicates(c),
         }
         self.selected = keep
@@ -742,7 +805,7 @@ impl<A: AppCommands> DesktopState<A> {
 
     /// Open the duplicates list for one file type, or for every type.
     pub fn show_duplicates(&mut self, c: Option<FileCategory>) {
-        self.query.clear();
+        self.save_tab_selection();
         self.view = View::Duplicates(c);
         self.selected = None;
         self.load_duplicates(c);
@@ -764,16 +827,150 @@ impl<A: AppCommands> DesktopState<A> {
             .collect()
     }
 
-    fn load_search(&mut self) {
-        let mut req = SearchRequest::new(self.query.clone());
-        req.limit = PAGE_SIZE;
-        if let Some(r) = self.root_filter {
-            req.filters.roots = vec![r];
+    fn scope_name(&self, root: Option<RootId>) -> String {
+        root.and_then(|id| self.roots.iter().find(|r| r.id == id))
+            .map_or_else(|| "all folders".to_owned(), |r| r.display_name.clone())
+    }
+
+    /// Send what is typed in the composer: add a search to the conversation
+    /// with counts per section and file type, and clear the composer.
+    /// Nothing happens for an empty composer.
+    pub fn run_search(&mut self) {
+        self.error = None;
+        let q = self.query.trim().to_owned();
+        self.view = View::Search;
+        self.items.clear();
+        self.selected = None;
+        if q.is_empty() {
+            return;
         }
-        match self.app.search(&req) {
+        let roots: Vec<RootId> = self.root_filter.into_iter().collect();
+        let result = self.app.search_overview(&q, &roots).map_err(|e| e.message);
+        self.chat.push(ChatTurn {
+            query: q,
+            root: self.root_filter,
+            scope: self.scope_name(self.root_filter),
+            result,
+            asked_ai: false,
+        });
+        self.query.clear();
+    }
+
+    /// Show the search panel (Ctrl+K, "Search" in the navigation).
+    pub fn show_search(&mut self) {
+        self.save_tab_selection();
+        self.view = View::Search;
+        self.items.clear();
+        self.selected = None;
+    }
+
+    /// Forget the conversation (result tabs stay open).
+    pub fn clear_chat(&mut self) {
+        self.chat.clear();
+    }
+
+    /// Open a result card as a tab (or switch to the tab already showing
+    /// it): the files of `section` and `category` for search `turn`.
+    pub fn open_results(
+        &mut self,
+        turn: usize,
+        section: SearchSection,
+        category: Option<FileCategory>,
+    ) {
+        let Some(t) = self.chat.get(turn) else {
+            return;
+        };
+        let (query, root) = (t.query.clone(), t.root);
+        let id = if let Some(tab) = self.tabs.iter().find(|x| {
+            x.query == query && x.root == root && x.section == section && x.category == category
+        }) {
+            tab.id
+        } else {
+            let id = self.next_tab;
+            self.next_tab += 1;
+            self.tabs.push(ResultTab {
+                id,
+                query,
+                root,
+                section,
+                category,
+                selected: None,
+            });
+            id
+        };
+        self.show_tab(id);
+    }
+
+    fn save_tab_selection(&mut self) {
+        if let View::Results(id) = self.view {
+            let sel = self.selected;
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.selected = sel;
+            }
+        }
+    }
+
+    /// Switch to an open result tab.
+    pub fn show_tab(&mut self, id: u32) {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return;
+        }
+        self.save_tab_selection();
+        self.view = View::Results(id);
+        self.selected = None;
+        self.load_tab(id);
+        let keep = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.selected);
+        self.selected = keep
+            .filter(|i| *i < self.items.len())
+            .or_else(|| (!self.items.is_empty()).then_some(0));
+    }
+
+    /// Close a result tab; closing the one shown goes to its neighbour, or
+    /// back to the search panel.
+    pub fn close_tab(&mut self, id: u32) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.tabs.remove(pos);
+        if self.view == View::Results(id) {
+            let next = self
+                .tabs
+                .get(pos)
+                .or_else(|| pos.checked_sub(1).and_then(|p| self.tabs.get(p)))
+                .map(|t| t.id);
+            self.view = View::Search;
+            match next {
+                Some(n) => self.show_tab(n),
+                None => self.show_search(),
+            }
+        }
+    }
+
+    /// The tab on screen, if a result tab is shown.
+    #[must_use]
+    pub fn current_tab(&self) -> Option<&ResultTab> {
+        match self.view {
+            View::Results(id) => self.tabs.iter().find(|t| t.id == id),
+            _ => None,
+        }
+    }
+
+    fn load_tab(&mut self, id: u32) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        let roots: Vec<RootId> = tab.root.into_iter().collect();
+        match self
+            .app
+            .search_section(&tab.query, &roots, tab.section, tab.category)
+        {
             Ok(page) => {
                 self.total = page.total.unwrap_or(page.hits.len() as u64);
-                self.index_incomplete = page.index_incomplete;
+                self.index_incomplete = page.index_incomplete || self.health.scanning.is_some();
                 self.items = page
                     .hits
                     .into_iter()
@@ -788,22 +985,8 @@ impl<A: AppCommands> DesktopState<A> {
         }
     }
 
-    /// The search box changed: search, or go back home when it is empty.
-    pub fn run_search(&mut self) {
-        self.error = None;
-        self.selected = None;
-        if self.query.trim().is_empty() {
-            if self.view == View::Search {
-                self.show_dashboard();
-            }
-            return;
-        }
-        self.view = View::Search;
-        self.load_search();
-        self.selected = (!self.items.is_empty()).then_some(0);
-    }
-
     pub fn show_dashboard(&mut self) {
+        self.save_tab_selection();
         self.view = if self.roots.is_empty() {
             View::Setup
         } else {
@@ -815,7 +998,7 @@ impl<A: AppCommands> DesktopState<A> {
     }
 
     pub fn show_category(&mut self, c: FileCategory) {
-        self.query.clear();
+        self.save_tab_selection();
         self.view = View::Category(c);
         self.selected = None;
         self.load_category(c);
@@ -865,13 +1048,25 @@ impl<A: AppCommands> DesktopState<A> {
         self.selected = Some(self.selected.map_or(0, |i| i.saturating_sub(1)));
     }
 
-    /// Esc: clear the search and go home.
+    /// Esc: in the search panel, clear the composer; in a result tab, go
+    /// back to the search panel; elsewhere go home.
     pub fn cancel(&mut self) {
-        self.query.clear();
         self.error = None;
-        if self.view != View::Setup {
-            self.show_dashboard();
+        match self.view {
+            View::Setup => self.query.clear(),
+            View::Search => self.query.clear(),
+            View::Results(_) => self.show_search(),
+            _ => {
+                self.query.clear();
+                self.show_dashboard();
+            }
         }
+    }
+
+    /// Indexing was left paused (now or when Trantor was last closed).
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.app.is_paused()
     }
 
     pub fn toggle_pause(&mut self) {
@@ -1097,31 +1292,79 @@ mod tests {
     }
 
     #[test]
-    fn search_selects_first_result_and_keyboard_moves() {
+    fn search_adds_a_turn_with_counts_per_section() {
         let mut s = state();
         s.query = "budget".into();
         s.run_search();
         assert_eq!(s.view, View::Search);
-        assert_eq!(s.items.len(), 2);
-        assert_eq!(s.selected, Some(0));
-        s.select_next();
-        s.select_next();
-        assert_eq!(s.selected, Some(1), "clamped at end");
-        s.select_prev();
-        s.select_prev();
-        assert_eq!(s.selected, Some(0), "clamped at start");
-        assert_eq!(s.items[0].folder, "finance");
+        assert!(s.query.is_empty(), "composer cleared after sending");
+        assert_eq!(s.chat.len(), 1);
+        let turn = &s.chat[0];
+        assert_eq!(turn.query, "budget");
+        assert_eq!(turn.scope, "all folders");
+        let o = turn.result.as_ref().expect("overview");
+        assert_eq!(
+            o.section(SearchSection::Names)
+                .expect("names")
+                .counts
+                .sheets,
+            2
+        );
+        // Empty composer: nothing is added.
+        s.query = "   ".into();
+        s.run_search();
+        assert_eq!(s.chat.len(), 1);
     }
 
     #[test]
-    fn clearing_search_returns_home() {
+    fn card_opens_a_tab_with_list_and_keyboard_moves() {
         let mut s = state();
         s.query = "budget".into();
         s.run_search();
+        s.open_results(0, SearchSection::Names, Some(FileCategory::Sheets));
+        assert_eq!(s.tabs.len(), 1);
+        let id = s.tabs[0].id;
+        assert_eq!(s.view, View::Results(id));
+        assert!(s.view.is_list());
+        assert_eq!(s.tabs[0].title(), "budget · Names · Sheets");
+        assert_eq!(s.items.len(), 2);
+        assert_eq!(s.selected, Some(0));
+        assert_eq!(s.items[0].folder, "finance");
+        s.select_next();
+        s.select_next();
+        assert_eq!(s.selected, Some(1), "clamped at end");
+        // Same card again: the existing tab, selection kept.
+        s.show_search();
+        s.open_results(0, SearchSection::Names, Some(FileCategory::Sheets));
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.selected, Some(1));
+        // Another card: a second tab.
+        s.open_results(0, SearchSection::Names, None);
+        assert_eq!(s.tabs.len(), 2);
+        let second = s.tabs[1].id;
+        s.close_tab(second);
+        assert_eq!(s.view, View::Results(id), "neighbour shown after close");
+        s.close_tab(id);
+        assert_eq!(s.view, View::Search);
+        assert!(s.items.is_empty());
+    }
+
+    #[test]
+    fn escape_clears_composer_then_leaves_tabs() {
+        let mut s = state();
+        s.query = "budget".into();
+        s.run_search();
+        s.open_results(0, SearchSection::Names, None);
+        s.cancel();
+        assert_eq!(s.view, View::Search, "Esc in a tab goes back to search");
+        s.query = "half typed".into();
+        s.cancel();
+        assert_eq!(s.view, View::Search);
+        assert!(s.query.is_empty());
+        assert!(s.error.is_none());
+        s.show_category(FileCategory::Images);
         s.cancel();
         assert_eq!(s.view, View::Dashboard);
-        assert!(s.items.is_empty());
-        assert!(s.error.is_none());
     }
 
     #[test]
@@ -1226,7 +1469,7 @@ mod tests {
     impl AppCommands for Semantic {
         fn search(
             &self,
-            r: &SearchRequest,
+            r: &trantor_domain::SearchRequest,
         ) -> trantor_domain::TrantorResult<trantor_domain::SearchPage> {
             self.inner.search(r)
         }
@@ -1313,7 +1556,7 @@ mod tests {
     impl AppCommands for Ai {
         fn search(
             &self,
-            r: &SearchRequest,
+            r: &trantor_domain::SearchRequest,
         ) -> trantor_domain::TrantorResult<trantor_domain::SearchPage> {
             self.inner.search(r)
         }

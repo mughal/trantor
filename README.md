@@ -76,9 +76,19 @@ The desktop app opens on a "Choose what to index" screen with your
 Documents, Desktop, Pictures and Downloads pre-ticked; nothing is read until
 you press **Start indexing**. After that it shows a colorful dashboard of
 file counts by type (Docs, Sheets, PDFs, Images, Videos, Others); click a
-tile to list those files with a preview pane, or type in the search box.
-Scanning runs in the background and can be paused; the footer shows what it
-is doing and how many files it has seen.
+tile to list those files with a preview pane. Scanning runs in the
+background and can be paused; a pause is remembered when you close Trantor,
+so it opens paused with a **Resume indexing** button. The footer shows what
+it is doing and how many files it has seen.
+
+**Search** (left pane, or Ctrl+K) is its own panel that works like a chat:
+type in the box at the bottom and press Enter. Each search is answered with
+cards in three groups: file name matches, exact words inside files, and
+close matches by meaning (files about the same thing without the exact
+words), each split by type ("11 Docs, 3 Sheets, 4 Images"). Click a card to
+open a tab with those files and a preview pane; right-click a file to open
+it with its default app, choose another app (Windows), show it in Explorer
+or copy its path.
 
 After a scan, the same background worker reads the text of documents (Word
 `.docx`/`.odt`, Excel `.xlsx`/`.xls`/`.ods`, PowerPoint `.pptx`/`.odp`, PDF,
@@ -93,7 +103,9 @@ Trantor's only network access and happens only when you ask) or point
 Trantor at your own ONNX embedding model folder. Everything then runs
 offline: documents are embedded in the background and a search for "pump
 pressure problems" also finds a report that only says "the reservoir pump
-lost pressure". File-name matches always come first.
+lost pressure". File-name matches always come first. If the model is already
+on disk (an earlier download, even one interrupted just before it finished
+installing), a new Trantor build uses it without downloading again.
 
 The database lives at `%LOCALAPPDATA%\Trantor\data\trantor.sqlite3` on Windows
 (override with `TRANTOR_DATA_DIR`). The core builds without optional
