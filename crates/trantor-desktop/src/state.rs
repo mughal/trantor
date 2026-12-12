@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trantor_app::{
     AiAnswerState, AiConfig, AiStatus, AiTest, AppCommands, BrowseOrder, BrowseRequest,
-    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, IndexHealth, SearchOverview,
-    SearchSection, SemanticState, SemanticStatus, semantic_copy, suggested_folders,
+    CategoryCounts, DuplicateCounts, FileCategory, FileSummary, IndexHealth, MatchCount,
+    SearchOverview, SearchSection, SemanticState, SemanticStatus, semantic_copy, suggested_folders,
 };
 use trantor_domain::{
     FileId, FileRecord, FileState, HashState, MatchKind, Provenance, RootId, ScanRoot, SearchHit,
@@ -307,6 +307,9 @@ pub struct DesktopState<A: AppCommands> {
     /// Result tabs opened from cards, in tab-strip order.
     pub tabs: Vec<ResultTab>,
     next_tab: u32,
+    /// How often the search's words occur in the selected file of an
+    /// exact-words tab (file, count if its text is indexed).
+    pub matches: Option<(FileId, Option<MatchCount>)>,
 }
 
 impl<A: AppCommands> DesktopState<A> {
@@ -364,6 +367,7 @@ impl<A: AppCommands> DesktopState<A> {
             chat: Vec::new(),
             tabs: Vec::new(),
             next_tab: 1,
+            matches: None,
         };
         s.refresh();
         if s.roots.is_empty() {
@@ -613,6 +617,24 @@ impl<A: AppCommands> DesktopState<A> {
         }
         let s = self.app.file_summary(id).ok().flatten();
         self.summary = Some((id, s));
+    }
+
+    /// Count the search's words in the selected file when an exact-words
+    /// tab is shown and the selection changed.
+    pub fn sync_matches(&mut self) {
+        let tab = self
+            .current_tab()
+            .filter(|t| t.section == SearchSection::Content)
+            .map(|t| t.query.clone());
+        let (Some(query), Some(id)) = (tab, self.selected_item().map(|i| i.file_id)) else {
+            self.matches = None;
+            return;
+        };
+        if self.matches.as_ref().is_some_and(|(f, _)| *f == id) {
+            return;
+        }
+        let m = self.app.exact_matches(id, &query).ok().flatten();
+        self.matches = Some((id, m));
     }
 
     /// Footer text about AI summaries, when the service is configured.

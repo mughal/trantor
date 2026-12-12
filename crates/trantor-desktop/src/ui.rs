@@ -1655,6 +1655,7 @@ impl TrantorApp {
                     ui.label(format!("…{excerpt}…"));
                 });
         }
+        self.exact_count(ui, item);
         self.preview_facts(ui, item);
         let copies: Vec<ListItem> = self.state.other_copies().into_iter().cloned().collect();
         if !copies.is_empty() {
@@ -1684,6 +1685,68 @@ impl TrantorApp {
         ui.add_space(6.0);
         ui.label(RichText::new("Location").weak());
         ui.add(egui::Label::new(item.path.display().to_string()).wrap());
+    }
+
+    /// "budget appears 3 times" for a file in an exact-words tab.
+    fn exact_count(&self, ui: &mut egui::Ui, item: &ListItem) {
+        let Some((id, Some(m))) = &self.state.matches else {
+            return;
+        };
+        if *id != item.file_id {
+            return;
+        }
+        let query = self
+            .state
+            .current_tab()
+            .map(|t| t.query.clone())
+            .unwrap_or_default();
+        let times = m.times();
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(section_color(SearchSection::Content).gamma_multiply(0.18))
+            .stroke(Stroke::new(1.0, section_color(SearchSection::Content)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(with_thousands(times))
+                            .size(22.0)
+                            .strong()
+                            .color(section_color(SearchSection::Content)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "exact match{} of \"{query}\" in this file",
+                            if times == 1 { "" } else { "es" }
+                        ))
+                        .strong(),
+                    );
+                });
+                if m.words.len() > 1 {
+                    let each = m
+                        .words
+                        .iter()
+                        .map(|(w, n)| format!("{w} ×{}", with_thousands(*n)))
+                        .collect::<Vec<_>>()
+                        .join(",  ");
+                    let lead = if m.phrase.unwrap_or(0) > 0 {
+                        "As a phrase; each word:"
+                    } else {
+                        "Not as a phrase; each word:"
+                    };
+                    ui.label(RichText::new(format!("{lead} {each}")).weak());
+                }
+                if !m.places.is_empty() {
+                    let shown: Vec<_> = m.places.iter().take(12).cloned().collect();
+                    let more = m.places.len().saturating_sub(shown.len());
+                    let mut t = format!("Found on {}", shown.join(", "));
+                    if more > 0 {
+                        t.push_str(&format!(" and {more} more"));
+                    }
+                    ui.label(RichText::new(t).weak());
+                }
+            });
     }
 
     fn preview_facts(&self, ui: &mut egui::Ui, item: &ListItem) {
@@ -2657,6 +2720,7 @@ impl eframe::App for TrantorApp {
         self.handle_keys(&ctx);
         self.update_facts(&ctx);
         self.state.sync_summary(false);
+        self.state.sync_matches();
         if self.state.ai_busy() {
             self.state.load_ai();
             ctx.request_repaint_after(Duration::from_millis(300));

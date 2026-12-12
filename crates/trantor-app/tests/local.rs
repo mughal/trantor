@@ -368,17 +368,12 @@ fn semantic_search_finds_meaning_with_own_model_folder() {
     req.mode = SearchMode::Keyword;
     assert!(app.search(&req).expect("kw").hits.is_empty());
 
-    // The search panel: "water valve" is only a close match by meaning;
-    // "reservoir" is an exact-words match, so it is not repeated there.
+    // The search panel lists close matches by meaning on their own.
     use trantor_app::SearchSection;
     let o = app.search_overview("water valve", &[]).expect("overview");
     let meaning = o.section(SearchSection::Meaning).expect("meaning");
     assert!(meaning.unavailable.is_none());
     assert!(meaning.total() >= 1);
-    let close = app
-        .search_section("reservoir", &[], SearchSection::Meaning, None)
-        .expect("close");
-    assert!(close.hits.iter().all(|h| h.file_name != "night_report.txt"));
 
     app.disable_semantic().expect("off");
     assert_eq!(app.semantic_status().state, SemanticState::Off);
@@ -510,6 +505,16 @@ fn search_overview_splits_names_text_and_types() {
     found.sort_unstable();
     assert_eq!(found, ["budget plan.txt", "minutes.txt"]);
     assert!(docs.hits.iter().all(|h| h.excerpt.is_some()));
+    let minutes = docs
+        .hits
+        .iter()
+        .find(|h| h.file_name == "minutes.txt")
+        .expect("minutes");
+    let counted = app
+        .exact_matches(minutes.file_id, "budget")
+        .expect("count")
+        .expect("has text");
+    assert_eq!(counted.times(), 1);
     let images = app
         .search_section(
             "budget",

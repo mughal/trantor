@@ -10,9 +10,11 @@ below `0.1.0` carry no compatibility promise.
   the bottom (Enter searches, Shift+Enter adds a line; Ctrl+Enter asks the
   AI when one is set up). Each search is answered with a dashboard of
   cards in three groups: file name matches, exact words inside files, and
-  close matches by meaning without the exact words, each split by file
-  type. Clicking a card opens a tab with those files and a preview pane;
-  tabs stay open until closed. Right-clicking a file offers Open (with the
+  close matches by meaning, each its own list (a file can be in several)
+  and split by file type. Clicking a card opens a tab with those files and
+  a preview pane; tabs stay open until closed. In an exact-words tab the
+  preview says how many times the words occur in the selected file (as a
+  phrase and per word) and on which pages, slides or sheets. Right-clicking a file offers Open (with the
   app for its type), Open with… (Windows), Show in Explorer, Open
   containing folder and Copy path.
 - `AppCommands::search_overview` and `search_section`, backed by

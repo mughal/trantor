@@ -7,7 +7,7 @@
 //! and type when the user opens it.
 
 use crate::browse::{CategoryCounts, FileCategory};
-use trantor_domain::{MatchKind, RootId, SearchHit, SearchPage, SearchRequest};
+use trantor_domain::{MatchKind, Provenance, RootId, SearchHit, SearchPage, SearchRequest};
 
 /// One group of results in the search panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,8 +16,8 @@ pub enum SearchSection {
     Names,
     /// Every word found, as written, inside the document text.
     Content,
-    /// Similar meaning without the exact words (needs the optional search
-    /// model). Files already in [`Self::Content`] are left out.
+    /// Similar meaning (needs the optional search model). A file can be in
+    /// this list and in [`Self::Content`]: each list stands on its own.
     Meaning,
 }
 
@@ -30,7 +30,7 @@ impl SearchSection {
         match self {
             Self::Names => "File name matches",
             Self::Content => "Exact words inside files",
-            Self::Meaning => "Close matches by meaning (without the exact words)",
+            Self::Meaning => "Close matches by meaning",
         }
     }
 
@@ -183,6 +183,109 @@ pub fn section_of(mut page: SearchPage, section: SearchSection) -> SearchPage {
     page
 }
 
+/// How often the words of a search occur in one document's text, for the
+/// preview of an exact-words match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchCount {
+    /// The whole search, words in order: how often it occurs. Only for
+    /// searches of two or more words.
+    pub phrase: Option<u64>,
+    /// Each word of the search and how often it occurs (the last word also
+    /// as the start of a longer word, as the search itself matches it).
+    pub words: Vec<(String, u64)>,
+    /// Where in the document the words occur ("page 3", "sheet Q1"), in
+    /// document order, without repeats.
+    pub places: Vec<String>,
+    /// Passages of the text that contain every word.
+    pub passages: u64,
+}
+
+impl MatchCount {
+    /// The headline number: phrase occurrences for a multi-word search
+    /// (when the phrase occurs), else occurrences of the rarest word.
+    #[must_use]
+    pub fn times(&self) -> u64 {
+        match self.phrase {
+            Some(n) if n > 0 => n,
+            _ => self.words.iter().map(|(_, n)| *n).min().unwrap_or(0),
+        }
+    }
+}
+
+fn tokens(s: &str) -> Vec<String> {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn place(p: &Provenance) -> Option<String> {
+    if let Some(n) = p.page {
+        Some(format!("page {n}"))
+    } else if let Some(n) = p.slide {
+        Some(format!("slide {n}"))
+    } else {
+        p.sheet.as_ref().map(|s| format!("sheet {s}"))
+    }
+}
+
+/// Count the words of `query` in a document's passages, the way the text
+/// search matches them: whole words, case-insensitive, the last word also
+/// as the start of a longer word.
+#[must_use]
+pub fn count_matches(query: &str, passages: &[(&str, &Provenance)]) -> MatchCount {
+    let words = tokens(query);
+    let mut out = MatchCount {
+        phrase: (words.len() > 1).then_some(0),
+        words: words.iter().map(|w| (w.clone(), 0)).collect(),
+        ..MatchCount::default()
+    };
+    if words.is_empty() {
+        return out;
+    }
+    let last = words.len() - 1;
+    let hit = |i: usize, t: &str| {
+        if i == last && words[i].chars().count() >= 2 {
+            t.starts_with(words[i].as_str())
+        } else {
+            t == words[i]
+        }
+    };
+    for (text, prov) in passages {
+        let toks = tokens(text);
+        let mut found = vec![0u64; words.len()];
+        for t in &toks {
+            for (i, f) in found.iter_mut().enumerate() {
+                if hit(i, t) {
+                    *f += 1;
+                }
+            }
+        }
+        if let Some(p) = out.phrase.as_mut() {
+            *p += toks
+                .windows(words.len())
+                .filter(|w| w.iter().enumerate().all(|(i, t)| hit(i, t)))
+                .count() as u64;
+        }
+        for (slot, n) in out.words.iter_mut().zip(&found) {
+            slot.1 += n;
+        }
+        if found.iter().all(|n| *n > 0) {
+            out.passages += 1;
+        }
+        if found.iter().any(|n| *n > 0)
+            && let Some(pl) = place(prov)
+            && !out.places.contains(&pl)
+        {
+            out.places.push(pl);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +325,38 @@ mod tests {
             )
             .expect("docs");
         assert!(docs.hits.is_empty());
+    }
+
+    #[test]
+    fn counts_words_phrase_and_places() {
+        let p1 = Provenance {
+            page: Some(1),
+            ..Provenance::default()
+        };
+        let p3 = Provenance {
+            page: Some(3),
+            ..Provenance::default()
+        };
+        let text = [
+            ("The Budget plan. Budget-plan two; budgeting aside.", &p1),
+            ("No match here at all.", &p1),
+            ("Final budget plan approved.", &p3),
+        ];
+        let c = count_matches("budget plan", &text);
+        assert_eq!(c.phrase, Some(3));
+        assert_eq!(
+            c.words,
+            [("budget".to_owned(), 3), ("plan".to_owned(), 3)],
+            "budgeting is not the word budget"
+        );
+        assert_eq!(c.places, ["page 1", "page 3"]);
+        assert_eq!(c.passages, 2);
+        assert_eq!(c.times(), 3);
+        // The last word matches as a prefix, like the search.
+        let one = count_matches("budg", &text);
+        assert_eq!(one.phrase, None);
+        assert_eq!(one.times(), 4);
+        assert_eq!(count_matches("  ", &text).times(), 0);
     }
 
     #[test]

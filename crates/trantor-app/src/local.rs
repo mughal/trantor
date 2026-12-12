@@ -392,14 +392,9 @@ fn meaning_summary(shared: &Shared, req: &SearchRequest) -> crate::SectionSummar
     #[cfg(feature = "semantic")]
     {
         use crate::SemanticState;
-        match shared.semantic.meaning_only(&shared.store, req).map(|r| {
-            r.and_then(|p| {
-                let ranked = p.hits.len();
-                without_exact_text(&shared.store, req, p).map(|q| (ranked, q))
-            })
-        }) {
-            Some(Ok((ranked, page))) => {
-                out.capped = ranked as u64 >= u64::from(req.limit);
+        match shared.semantic.meaning_only(&shared.store, req) {
+            Some(Ok(page)) => {
+                out.capped = page.hits.len() as u64 >= u64::from(req.limit);
                 out.counts = crate::overview::count_hits(&page.hits);
                 out.unavailable = None;
             }
@@ -420,21 +415,6 @@ fn meaning_summary(shared: &Shared, req: &SearchRequest) -> crate::SectionSummar
         }
     }
     out
-}
-
-/// Drop files that contain the exact words from a by-meaning page: the
-/// "close matches" section lists what the text section does not.
-#[cfg(feature = "semantic")]
-fn without_exact_text(
-    store: &Store,
-    req: &SearchRequest,
-    mut page: SearchPage,
-) -> TrantorResult<SearchPage> {
-    let exact = store.find_from(req, HitSource::Content, &[], &CancelToken::new())?;
-    let ids: std::collections::HashSet<_> = exact.hits.iter().map(|h| h.file_id).collect();
-    page.hits.retain(|h| !ids.contains(&h.file_id));
-    page.total = Some(page.hits.len() as u64);
-    Ok(page)
 }
 
 fn check_limit(limit: u32) -> TrantorResult<()> {
@@ -815,6 +795,22 @@ impl AppCommands for LocalApp {
         })
     }
 
+    fn exact_matches(
+        &self,
+        file: trantor_domain::FileId,
+        query: &str,
+    ) -> TrantorResult<Option<crate::MatchCount>> {
+        let chunks = self.shared.store.file_chunks(file)?;
+        if chunks.is_empty() {
+            return Ok(None);
+        }
+        let parts: Vec<_> = chunks
+            .iter()
+            .map(|(c, _)| (c.text.as_str(), &c.provenance))
+            .collect();
+        Ok(Some(crate::overview::count_matches(query, &parts)))
+    }
+
     fn search_section(
         &self,
         query: &str,
@@ -832,8 +828,7 @@ impl AppCommands for LocalApp {
             SearchSection::Meaning => {
                 #[cfg(feature = "semantic")]
                 if let Some(page) = self.shared.semantic.meaning_only(store, &req) {
-                    let page = without_exact_text(store, &req, page?)?;
-                    return Ok(crate::overview::keep_category(page, category));
+                    return Ok(crate::overview::keep_category(page?, category));
                 }
                 return Ok(SearchPage {
                     hits: Vec::new(),

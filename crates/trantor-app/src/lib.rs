@@ -28,7 +28,7 @@ pub use browse::{BrowseOrder, BrowsePage, BrowseRequest, CategoryCounts, FileCat
 pub use dupes::{DuplicateCounts, DuplicateStat};
 pub use local::{LocalApp, LocalOptions};
 pub use mock::MockApp;
-pub use overview::{SearchOverview, SearchSection, SectionSummary};
+pub use overview::{MatchCount, SearchOverview, SearchSection, SectionSummary};
 pub use suggest::{FolderSuggestion, suggested_folders};
 pub use trantor_storage::DuplicatePage;
 
@@ -193,6 +193,16 @@ pub trait AppCommands: Send + Sync {
         let meaning = (self.semantic_status().state != SemanticState::Ready)
             .then(|| "Search by meaning is off".to_owned());
         Ok(overview::from_combined(query, &page, meaning))
+    }
+    /// How often the words of `query` occur in the text of one file (for
+    /// the preview of an exact-words match). `None` when its text is not
+    /// in the index.
+    fn exact_matches(
+        &self,
+        _file: trantor_domain::FileId,
+        _query: &str,
+    ) -> TrantorResult<Option<MatchCount>> {
+        Ok(None)
     }
     /// The files of one section of [`Self::search_overview`], of one type
     /// (`None` = every type), best first, at most

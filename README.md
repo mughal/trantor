@@ -84,9 +84,11 @@ it is doing and how many files it has seen.
 **Search** (left pane, or Ctrl+K) is its own panel that works like a chat:
 type in the box at the bottom and press Enter. Each search is answered with
 cards in three groups: file name matches, exact words inside files, and
-close matches by meaning (files about the same thing without the exact
-words), each split by type ("11 Docs, 3 Sheets, 4 Images"). Click a card to
-open a tab with those files and a preview pane; right-click a file to open
+close matches by meaning (files about the same thing), each its own list and
+split by type ("11 Docs, 3 Sheets, 4 Images"); a file can be in more than one
+list. Click a card to open a tab with those files and a preview pane (for
+exact words, the preview says how many times they occur in the file and on
+which pages); right-click a file to open
 it with its default app, choose another app (Windows), show it in Explorer
 or copy its path.
 
