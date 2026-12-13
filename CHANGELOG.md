@@ -5,6 +5,8 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+## [0.0.7] — 2026-12-13
+
 ### Added
 - The preview pane shows a file's SHA-256 hash, with Copy and Find
   buttons. A missing hash is calculated on the spot (automatically up to
