@@ -396,13 +396,22 @@ mod ort_rt {
     }
 
     fn runtime() -> &'static Runtime {
+        if let Some(rt) = RUNTIME.get() {
+            return rt;
+        }
+        // A standalone installation may acquire the runtime later in this process.
+        static MISSING: OnceLock<Runtime> = OnceLock::new();
+        match dll_path() {
+            Some(path) => initialize(path),
+            None => MISSING.get_or_init(|| Runtime {
+                env: None,
+                status: format!("not used: no {DLL_NAME} next to the program (using tract)"),
+            }),
+        }
+    }
+
+    fn initialize(path: PathBuf) -> &'static Runtime {
         RUNTIME.get_or_init(|| {
-            let Some(path) = dll_path() else {
-                return Runtime {
-                    env: None,
-                    status: format!("not used: no {DLL_NAME} next to the program (using tract)"),
-                };
-            };
             // Loading a DLL that is missing a dependency (the Visual C++
             // runtime) must not take Trantor down: fall back to tract.
             let built = std::panic::catch_unwind(|| {
@@ -454,6 +463,54 @@ mod ort_rt {
     #[derive(Debug)]
     pub struct ImageSession(Session);
     impl ImageSession {
+        #[cfg(windows)]
+        pub const WINDOWS_X64_SHA256: &'static str =
+            "348c3d29d6995eee37e3451825eaddb7ea7400be3afda6ca2286b12bc775f042";
+
+        #[cfg(windows)]
+        pub fn runtime_present() -> bool {
+            RUNTIME.get().is_some_and(|r| r.env.is_some())
+                || dll_path().is_some_and(|p| p.is_file())
+        }
+
+        /// Check the pinned image on every cold load. Hold a read-only sharing
+        /// handle through initialization so the file cannot be replaced mid-load.
+        #[cfg(windows)]
+        pub fn activate_downloaded(path: &Path) -> Result<(), String> {
+            use sha2::{Digest, Sha256};
+            use std::os::windows::fs::OpenOptionsExt;
+            let path = path.canonicalize().map_err(|e| e.to_string())?;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            let mut hash = Sha256::new();
+            let mut buf = [0u8; 16384];
+            loop {
+                let n = std::io::Read::read(&mut file, &mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            let digest = hash
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if digest != Self::WINDOWS_X64_SHA256 {
+                return Err("ONNX Runtime failed verification.".into());
+            }
+            let rt = initialize(path);
+            if rt.env.is_none() {
+                return Err(format!(
+                    "Restart Trantor and check the Visual C++ runtime. {}",
+                    rt.status
+                ));
+            }
+            Ok(())
+        }
         pub fn available() -> bool {
             runtime().env.is_some()
         }

@@ -6,6 +6,7 @@ below `0.1.0` carry no compatibility promise.
 ## [Unreleased]
 
 - Offer an optional verified English PaddleOCR download in Indexing settings.
+  The standalone EXE downloads the verified ONNX Runtime on request if missing.
   Windows OCR remains the default. Engine selection keeps existing indexed text.
 
 - Navigate highlighted passages with F3 and Shift+F3. Render and zoom

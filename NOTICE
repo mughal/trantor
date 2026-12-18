@@ -7,7 +7,9 @@ See the LICENSE file for the full terms.
 The release ZIP also contains onnxruntime.dll, Microsoft's ONNX Runtime,
 distributed unmodified under the MIT License (ONNXRUNTIME-LICENSE.txt and
 ONNXRUNTIME-ThirdPartyNotices.txt). It is optional: without it Trantor runs
-its models on tract.
+its embedding models on tract. The optional English PaddleOCR installer
+also offers this runtime on demand and includes LICENSE and
+ThirdPartyNotices.txt in its versioned runtime folder.
 
 Origin of the idea
 ------------------

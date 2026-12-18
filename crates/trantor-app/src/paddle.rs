@@ -16,6 +16,54 @@ use trantor_embed::{
 };
 use trantor_extract::native::Recognition;
 
+fn runtime_files() -> FileSet {
+    FileSet {
+        id: "onnxruntime-win-x64-1.32.0",
+        display_name: "Microsoft ONNX Runtime",
+        marker: "installed",
+        marker_contents: "1.32.0".into(),
+        files: &[
+            ModelFile {
+                name: "onnxruntime.dll",
+                size: 20_602_168,
+                url: "https://github.com/mughal/trantor/releases/download/v0.0.7/onnxruntime.dll",
+                digest: Digest::Sha256(ImageSession::WINDOWS_X64_SHA256),
+            },
+            ModelFile {
+                name: "LICENSE",
+                size: 1073,
+                url: "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.32.0/LICENSE",
+                digest: Digest::Sha256(
+                    "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+                ),
+            },
+            ModelFile {
+                name: "ThirdPartyNotices.txt",
+                size: 334795,
+                url: "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.32.0/ThirdPartyNotices.txt",
+                digest: Digest::Sha256(
+                    "d8696258afcf9df7827a5e01d6b6d55ee9b461b4e82020f5f48242deb9cc2270",
+                ),
+            },
+        ],
+    }
+}
+
+fn ensure_runtime(root: &Path) -> Result<(), String> {
+    if ImageSession::available() {
+        return Ok(());
+    }
+    let set = runtime_files();
+    if !set.is_installed(root) {
+        return Err("Download PaddleOCR to install ONNX Runtime.".into());
+    }
+    let dir = set.dir(root);
+    ImageSession::activate_downloaded(&dir.join("onnxruntime.dll")).inspect_err(|_| {
+        // Invalidate the cache so an explicit retry can replace a damaged file.
+        let _ = std::fs::remove_file(dir.join(set.marker));
+    })
+}
+
 fn files() -> FileSet {
     FileSet {
         id: "pp-ocrv5-mobile-en",
@@ -72,7 +120,9 @@ pub struct Engine {
 }
 impl Engine {
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
-        let status = if files().is_installed(&dir) {
+        let status = if files().is_installed(&dir)
+            && (ImageSession::runtime_present() || runtime_files().is_installed(&dir))
+        {
             Status::Ready
         } else {
             Status::Missing
@@ -118,24 +168,39 @@ impl Engine {
         }
     }
     fn install(&self, token: CancelToken) {
-        let me = self;
+        let result = self.fetch(&token);
+        match result {
+            Err(_) if token.is_cancelled() => self.set(Status::Missing),
+            Err(e) => self.set(Status::Failed(e)),
+            Ok(()) => self.set(Status::Ready),
+        }
+    }
+    fn fetch(&self, token: &CancelToken) -> Result<(), String> {
+        let mut sets = Vec::new();
         if !ImageSession::available() {
-            me.set(Status::Failed("ONNX Runtime unavailable. Use the full Windows package with onnxruntime.dll beside Trantor and restart.".into()));
-            return;
-        }
-        let progress = |n, total| {
-            if let Ok(mut s) = me.state.lock() {
-                s.0 = Status::Downloading(n as f32 / total as f32)
+            if !cfg!(target_arch = "x86_64") {
+                return Err("The runtime download requires Windows x64.".into());
             }
-        };
-        match files().download(&me.dir, &progress, &token) {
-            Ok(_) => match Models::open(&me.dir) {
-                Ok(_) => me.set(Status::Ready),
-                Err(e) => me.set(Status::Failed(format!("Cannot load PaddleOCR. {e}"))),
-            },
-            Err(e) if e.kind == trantor_domain::ErrorKind::Cancelled => me.set(Status::Missing),
-            Err(e) => me.set(Status::Failed(e.message)),
+            sets.push(runtime_files());
         }
+        sets.push(files());
+        sets.retain(|s| !s.is_installed(&self.dir));
+        let total = sets.iter().map(FileSet::size).sum::<u64>();
+        let mut done = 0;
+        for set in sets {
+            token.check().map_err(|e| e.message)?;
+            let progress = |n, _| {
+                if let Ok(mut s) = self.state.lock() {
+                    s.0 = Status::Downloading((done + n) as f32 / total as f32);
+                }
+            };
+            set.download(&self.dir, &progress, token)
+                .map_err(|e| e.message)?;
+            done += set.size();
+        }
+        token.check().map_err(|e| e.message)?;
+        Models::open(&self.dir).map_err(|e| format!("Cannot load PaddleOCR. {e}"))?;
+        token.check().map_err(|e| e.message)
     }
     pub(crate) fn recognize(&self, data: &[u8]) -> Result<Recognition, String> {
         let mut models = self
@@ -185,6 +250,7 @@ impl Models {
                 return Err(format!("{} failed verification.", file.name));
             }
         }
+        ensure_runtime(root)?;
         let yaml = std::fs::read_to_string(dir.join("inference.yml")).map_err(|e| e.to_string())?;
         Ok(Self {
             det: ImageSession::open(&dir.join("det.onnx"))?,
@@ -412,6 +478,17 @@ mod tests {
         let p: crate::preview::Preferences =
             serde_json::from_str(r#"{"images":true}"#).expect("legacy");
         assert!(p.images && !p.paddle);
+    }
+    #[test]
+    fn refuses_unverified_runtime() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("onnxruntime.dll");
+        std::fs::write(&path, b"synthetic").expect("file");
+        assert!(
+            ImageSession::activate_downloaded(&path)
+                .expect_err("corrupt")
+                .contains("verification")
+        );
     }
     #[test]
     fn never_fetch_missing_models_during_recognition() {

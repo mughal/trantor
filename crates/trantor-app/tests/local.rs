@@ -923,6 +923,7 @@ fn windows_ocr_indexes_screenshot_and_scanned_pdf() {
     }
     let files = tempfile::tempdir().expect("root");
     let data = tempfile::tempdir().expect("data");
+    let download = std::env::var_os("TRANTOR_TEST_PADDLE_DOWNLOAD").is_some();
     let paddle = std::env::var_os("TRANTOR_TEST_PADDLE_DIR");
     if let Some(source) = &paddle {
         let dir = data.path().join("models/pp-ocrv5-mobile-en");
@@ -936,16 +937,36 @@ fn windows_ocr_indexes_screenshot_and_scanned_pdf() {
     std::fs::write(files.path().join("screen.png"), png).expect("screenshot");
     std::fs::write(files.path().join("scan.pdf"), document(Some(pixels))).expect("scan");
     let app = app(data.path(), true);
+    #[cfg(feature = "semantic")]
+    if download {
+        use trantor_app::paddle::Status;
+        assert!(matches!(app.paddle().status(), Status::Missing));
+        app.paddle().download();
+        let until = Instant::now() + Duration::from_secs(240);
+        while matches!(app.paddle().status(), Status::Downloading(_)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            matches!(app.paddle().status(), Status::Ready),
+            "{:?}",
+            app.paddle().status()
+        );
+        assert!(
+            data.path()
+                .join("models/onnxruntime-win-x64-1.32.0/onnxruntime.dll")
+                .is_file()
+        );
+    }
     let root = app.add_root(files.path()).expect("add");
     app.set_preview_settings(trantor_app::preview::Preferences {
         images: true,
         scans: true,
-        paddle: paddle.is_some(),
+        paddle: download || paddle.is_some(),
         ..Default::default()
     })
     .expect("enable");
     app.request_rescan(root.id).expect("queue");
-    let until = Instant::now() + Duration::from_secs(45);
+    let until = Instant::now() + Duration::from_secs(120);
     let hits = loop {
         let page = app
             .search_section(
@@ -973,7 +994,7 @@ fn windows_ocr_indexes_screenshot_and_scanned_pdf() {
                 .expect("lookup")
                 .expect("info")
                 .extractor,
-            if paddle.is_some() {
+            if download || paddle.is_some() {
                 "paddle-ocr-en"
             } else {
                 "windows-ocr"
@@ -988,7 +1009,7 @@ fn windows_ocr_indexes_screenshot_and_scanned_pdf() {
         })()
         .expect("preview");
         assert!(preview.image.is_some());
-        if paddle.is_some() {
+        if download || paddle.is_some() {
             assert!(!preview.boxes.is_empty());
         } else {
             assert_eq!(preview.boxes.len(), 2);

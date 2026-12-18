@@ -98,8 +98,8 @@ impl Panel {
                     other=>{
                         if let Status::Failed(error)=other{ui.colored_label(ui.visuals().error_fg_color,error);}
                         if self.prefs.paddle{ui.label("OCR paused. Select Windows OCR or restore PaddleOCR.");}
-                        ui.weak("Optional English models from PaddlePaddle on Hugging Face. Documents stay on this PC.");
-                        if ui.button("Download PaddleOCR English · 12.7 MB").clicked(){engine.download();ui.ctx().request_repaint();}
+                        ui.weak("English models from Hugging Face (12.7 MB). Includes Microsoft ONNX Runtime from GitHub if needed (+20.9 MB). Documents stay on this PC.");
+                        if ui.button("Download PaddleOCR English").clicked(){engine.download();ui.ctx().request_repaint();}
                     }
                 }
             });

@@ -169,8 +169,12 @@ All three start off. Text highlights and Quiet OCR start on. No separate
 model download or API key is needed for these features.
 
 - **Windows OCR** is the default. To try English PP-OCRv5 Mobile, use
-  **OCR engine → Download PaddleOCR English · 12.7 MB** in the same settings.
-  The full Windows package includes the required `onnxruntime.dll`.
+  **OCR engine → Download PaddleOCR English** in the same settings.
+  The standalone Windows x64 EXE is sufficient. English models use 12.7 MB.
+  If ONNX Runtime is missing, the same button downloads its pinned DLL and
+  notices from GitHub (another 20.9 MB). The runtime stays in the local
+  models folder and loads without a restart. A working bundled runtime
+  is reused. No administrator installation is needed.
   Downloading fetches the [detector](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx)
   and [English recognizer and dictionary](https://huggingface.co/PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx)
   from Hugging Face. Cancel and resume with the same button. Files are

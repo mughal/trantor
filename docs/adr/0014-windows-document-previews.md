@@ -28,7 +28,13 @@ PP-OCRv5 Mobile through the existing ONNX Runtime loader. The default
 remains Windows OCR. Only the download button initiates HTTPS requests.
 The detector, recognizer and English dictionary are pinned by revision,
 size and SHA-256. The model set lives in `models/pp-ocrv5-mobile-en`.
-The release DLL is required. The embedding fallback does not run OCR.
+The standalone Windows x64 EXE fetches the pinned ONNX Runtime DLL from
+the v0.0.7 Trantor release and Microsoft notices from GitHub only when
+the user requests PaddleOCR and no working runtime is available. The
+runtime lives in models/onnxruntime-win-x64-1.32.0. The loader verifies
+the SHA-256 again on every cold load and initializes the shared process
+runtime even after an earlier check found no DLL. The embedding fallback
+does not run OCR. No changes to PATH or system installation are needed.
 
 A mutex serializes preview and background inference. Sessions are
 initialized off the UI thread with one thread each and reused until exit.
@@ -51,6 +57,10 @@ For a local full-engine smoke test, set `TRANTOR_TEST_WINDOWS_OCR=1`,
 `cargo test -p trantor-app --test local windows_ocr_indexes_screenshot_and_scanned_pdf`.
 The test copies the installed models into a temporary directory and uses
 synthetic documents. Omit the Paddle directory to test Windows OCR.
+To test a fresh installation with networking, leave both DLL and model
+overrides unset, start without a DLL next to the test binary, and set
+TRANTOR_TEST_WINDOWS_OCR=1 and TRANTOR_TEST_PADDLE_DOWNLOAD=1. This
+explicit test downloads the components into a temporary directory.
 
 ## Data and rollback
 
