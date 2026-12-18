@@ -8,6 +8,12 @@ publish.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+windows-documents = ["dep:windows"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version="0.62.2", optional=true, features=["Data_Pdf","Foundation","Storage_Streams","Graphics_Imaging","Media_Ocr","Globalization"] }
+
 [dependencies]
 trantor-domain.workspace = true
 zip.workspace = true

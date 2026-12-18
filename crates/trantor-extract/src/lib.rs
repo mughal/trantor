@@ -20,6 +20,8 @@
 
 pub mod chunk;
 mod html;
+#[cfg(all(windows, feature = "windows-documents"))]
+pub mod native;
 mod ooxml;
 mod pdf;
 mod sheet;
@@ -261,7 +263,7 @@ fn parse(
     }
 }
 
-fn read_bounded(path: &Path, max: u64) -> TrantorResult<Vec<u8>> {
+pub fn read_bounded(path: &Path, max: u64) -> TrantorResult<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     if len > max {

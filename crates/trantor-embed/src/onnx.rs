@@ -356,6 +356,8 @@ pub fn ort_status() -> String {
 }
 
 #[cfg(feature = "ort")]
+pub use ort_rt::ImageSession;
+#[cfg(feature = "ort")]
 mod ort_rt {
     //! ONNX Runtime, loaded at run time from `onnxruntime.dll` so the build
     //! never downloads binaries and Trantor still runs (on tract) without it.
@@ -446,6 +448,41 @@ mod ort_rt {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get() / 2)
             .clamp(1, 8)
+    }
+
+    /// Serial CPU inference for a single NCHW image.
+    #[derive(Debug)]
+    pub struct ImageSession(Session);
+    impl ImageSession {
+        pub fn available() -> bool {
+            runtime().env.is_some()
+        }
+        pub fn open(path: &Path) -> Result<Self, String> {
+            let env = runtime().env.as_ref().ok_or("ONNX Runtime unavailable")?;
+            let mut builder = Session::builder(env)
+                .map_err(|e| e.to_string())?
+                .with_intra_threads(1)
+                .map_err(|e| e.to_string())?
+                .with_inter_threads(1)
+                .map_err(|e| e.to_string())?;
+            builder
+                .commit_from_file(path)
+                .map(Self)
+                .map_err(|e| e.to_string())
+        }
+        pub fn run(
+            &mut self,
+            h: usize,
+            w: usize,
+            pixels: Vec<f32>,
+        ) -> Result<(Vec<usize>, Vec<f32>), String> {
+            let input = Tensor::from_array(([1, 3, h, w], pixels)).map_err(|e| e.to_string())?;
+            let outputs = self.0.run(ort::inputs![input]).map_err(|e| e.to_string())?;
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?;
+            Ok((shape.iter().map(|&x| x as usize).collect(), data.to_vec()))
+        }
     }
 
     pub struct OrtModel {

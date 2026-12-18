@@ -8,7 +8,7 @@
 //! number of files seen on the right.
 //!
 //! The search panel works like a chat: a composer at the bottom, and each
-//! search answered with cards per section (file names, exact words inside
+//! search answered with cards per section (file names, exact text inside
 //! files, close matches by meaning) and file type. A card opens a result
 //! tab with the file list and preview; right-click on a file offers Open,
 //! Open with, Show in Explorer and Copy path.
@@ -51,6 +51,25 @@ pub fn run(app: Result<LocalApp, String>, offset: time::UtcOffset) -> eframe::Re
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            // Use an installed Windows fallback for Urdu and Arabic glyphs.
+            // No font files are redistributed or fetched.
+            #[cfg(windows)]
+            if let Some(windows) = std::env::var_os("SystemRoot")
+                && let Ok(data) = std::fs::read(
+                    std::path::PathBuf::from(windows)
+                        .join("Fonts")
+                        .join("tahoma.ttf"),
+                )
+            {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts
+                    .font_data
+                    .insert("Tahoma".into(), egui::FontData::from_owned(data).into());
+                for family in fonts.families.values_mut() {
+                    family.push("Tahoma".into());
+                }
+                cc.egui_ctx.set_fonts(fonts);
+            }
             apply_style(&cc.egui_ctx);
             style_native_frame(cc);
             Ok(match app {
@@ -313,6 +332,7 @@ const HASH_COLOR: Color32 = Color32::from_rgb(0x0E, 0x74, 0x90);
 
 /// What a click in a search reply asked for.
 enum ReplyClick {
+    Correct,
     /// Open a section (of one type, or all) in a tab.
     Open(SearchSection, Option<FileCategory>),
     /// Open a section in a tab with this file selected.
@@ -552,6 +572,7 @@ fn section_card(
                     });
                 }
             });
+
             if let Some(why) = &sec.unavailable {
                 ui.add_space(6.0);
                 ui.label(RichText::new(why).weak().italics());
@@ -568,7 +589,17 @@ fn section_card(
             }
             if sec.total() == 0 {
                 ui.add_space(6.0);
-                ui.label(RichText::new("No matches.").weak());
+                ui.label(
+                    RichText::new(match sec.section {
+                        SearchSection::Content => {
+                            "No exact text found. Try a shorter phrase or check punctuation."
+                        }
+                        SearchSection::Names => "No matching names or paths.",
+                        SearchSection::Meaning => "No similar passages found.",
+                        SearchSection::Hash => "No matching files.",
+                    })
+                    .weak(),
+                );
                 return;
             }
             ui.add_space(4.0);
@@ -647,6 +678,30 @@ fn reply_block(ui: &mut egui::Ui, turn: &ChatTurn) -> Option<ReplyClick> {
         section_card(ui, sec, &mut out);
         return out;
     }
+    let options = turn.plan.options;
+    ui.horizontal_wrapped(|ui| {
+        for label in &turn.plan.labels {
+            ui.strong(label);
+        }
+        if options.match_case {
+            ui.label("Match case");
+        }
+        if options.ignore_accents {
+            ui.label("Ignore accents");
+        }
+        if options.flexible_spaces {
+            ui.label("Flexible spacing");
+        }
+    });
+    if let Some(word) = &turn.suggestion
+        && ui.link(format!("Did you mean “{word}”?")).clicked()
+    {
+        out = Some(ReplyClick::Correct);
+    }
+    if o.sections.len() == 1 {
+        section_card(ui, &o.sections[0], &mut out);
+        return out;
+    }
     let n = |s| o.section(s).map_or(0, trantor_app::SectionSummary::total);
     ui.horizontal_wrapped(|ui| {
         let total = o.total();
@@ -654,13 +709,13 @@ fn reply_block(ui: &mut egui::Ui, turn: &ChatTurn) -> Option<ReplyClick> {
             ui.label(RichText::new(format!("Nothing found in {}.", turn.scope)).strong());
         } else {
             ui.label(
-                RichText::new(format!("{} results", with_thousands(total)))
+                RichText::new(format!("{} matches", with_thousands(total)))
                     .strong()
                     .size(15.0),
             );
             ui.label(
                 RichText::new(format!(
-                    "in {} · {} by name · {} with the exact words · {} by meaning",
+                    "in {} · {} by name · {} with exact text · {} by meaning",
                     turn.scope,
                     with_thousands(n(SearchSection::Names)),
                     with_thousands(n(SearchSection::Content)),
@@ -692,6 +747,7 @@ fn reply_block(ui: &mut egui::Ui, turn: &ChatTurn) -> Option<ReplyClick> {
 
 struct TrantorApp {
     state: DesktopState<LocalApp>,
+    document: crate::document::Panel,
     offset: time::UtcOffset,
     focus_search: bool,
     last_refresh: Instant,
@@ -713,7 +769,12 @@ struct TrantorApp {
 impl TrantorApp {
     fn new(app: LocalApp, offset: time::UtcOffset) -> Self {
         Self {
-            state: DesktopState::new(app),
+            document: crate::document::Panel::new(app.preview_settings()),
+            state: {
+                let mut state = DesktopState::new(app);
+                state.offset = offset;
+                state
+            },
             offset,
             focus_search: true,
             last_refresh: Instant::now(),
@@ -1438,13 +1499,13 @@ impl TrantorApp {
             let dupes = matches!(self.state.view, View::Duplicates(_));
             let mut label = if dupes {
                 let mut l = format!(
-                    "{} files in {} sets of identical copies, {} could be freed",
+                    "{} files · {} sets · {} recoverable · Most copies first",
                     with_thousands(self.state.total),
                     with_thousands(self.state.dup_sets),
                     human_size(self.state.dup_extra_bytes)
                 );
                 if shown < self.state.total {
-                    l.push_str(&format!(" (showing the largest {})", with_thousands(shown)));
+                    l.push_str(&format!(" (showing the first {})", with_thousands(shown)));
                 }
                 l
             } else if shown < self.state.total {
@@ -1536,7 +1597,7 @@ impl TrantorApp {
             .striped(!dupes)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(if dupes { 70.0 } else { 26.0 }))
+            .column(Column::exact(if dupes { 100.0 } else { 26.0 }))
             .column(Column::remainder().at_least(180.0).clip(true))
             .column(
                 Column::initial(220.0)
@@ -1551,7 +1612,7 @@ impl TrantorApp {
         }
         table
             .header(22.0, |mut h| {
-                let first = if dupes { "Set" } else { "" };
+                let first = if dupes { "Set / copies" } else { "" };
                 for t in [first, "Name", folder_header, "Size", "Modified"] {
                     h.col(|ui| {
                         ui.strong(t);
@@ -1747,6 +1808,7 @@ impl TrantorApp {
                 }
             });
         match click {
+            Some((turn, ReplyClick::Correct)) => self.state.accept_suggestion(turn),
             Some((turn, ReplyClick::Open(section, cat))) => {
                 self.state.open_results(turn, section, cat);
             }
@@ -1772,13 +1834,36 @@ impl TrantorApp {
     fn chat_welcome(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(30.0);
-            ui.heading("What are you looking for?");
-            ui.add_space(4.0);
+            ui.heading("Find a file");
+            ui.add_space(6.0);
+            ui.label("Type a name, paste a sentence or describe a file. Press Enter to search.");
+            ui.add_space(16.0);
+            for (section, example) in [
+                (
+                    SearchSection::Names,
+                    "Excel files about salaries modified last month",
+                ),
+                (SearchSection::Content, "Payment is due within 30 days."),
+                (SearchSection::Meaning, "last year's travel expenses"),
+            ] {
+                let response = ui.add(
+                    egui::Button::new(
+                        RichText::new(format!("{}   ·   {example}", section.title())).strong(),
+                    )
+                    .min_size(Vec2::new(ui.available_width().min(410.0), 34.0))
+                    .stroke(Stroke::new(1.0, section_color(section)))
+                    .corner_radius(CornerRadius::same(8)),
+                );
+                if response.on_hover_text("Use this example").clicked() {
+                    self.state.query = example.to_owned();
+                    self.focus_search = true;
+                }
+                ui.add_space(6.0);
+            }
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Type below and press Enter. Trantor shows what matches by file name, \
-                     the exact words inside your documents, and (with search by meaning) \
-                     files about the same thing. Click a card to see the files.",
+                    "Names and text ignore case by default. Meaning search needs a local model.",
                 )
                 .weak(),
             );
@@ -1793,6 +1878,13 @@ impl TrantorApp {
         let mut send = false;
         let mut ask = false;
         let mut pick_root: Option<Option<trantor_domain::RootId>> = None;
+        ui.horizontal_wrapped(|ui|{
+            ui.checkbox(&mut self.state.options.match_case,"Match case").on_hover_text("Names and document text only. Meaning search always ignores query case.");
+            ui.checkbox(&mut self.state.options.ignore_accents,"Ignore accents").on_hover_text("Find résumé with resume in names and text.");
+            ui.checkbox(&mut self.state.options.flexible_spaces,"Flexible spacing").on_hover_text("Match spaces, tabs and line breaks in document text.");
+            ui.checkbox(&mut self.state.interpret_filters,"Smart filters").on_hover_text("Try Excel files about salaries modified last month. Turn off to find the literal sentence.");
+        });
+        ui.add_space(4.0);
         let focused = self.composer_focused;
         egui::Frame::new()
             .fill(ui.visuals().extreme_bg_color)
@@ -1814,9 +1906,7 @@ impl TrantorApp {
                     let right = if ai { 270.0 } else { 200.0 };
                     let edit = ui.add(
                         egui::TextEdit::multiline(&mut self.state.query)
-                            .hint_text(
-                                "Search names, words inside files, or describe what you need…",
-                            )
+                            .hint_text("File name, exact sentence or description…")
                             .font(egui::FontId::proportional(15.0))
                             .desired_rows(1)
                             .return_key(egui::KeyboardShortcut::new(
@@ -2018,7 +2108,7 @@ impl TrantorApp {
                         MatchKind::ExactFilename => "exact file name",
                         MatchKind::Filename => "file name",
                         MatchKind::Path => "folder path",
-                        MatchKind::Content => "words in the text",
+                        MatchKind::Content => "exact text",
                         MatchKind::Semantic => "similar meaning",
                         MatchKind::Summary => "words in the AI summary",
                         MatchKind::Hash => "same SHA-256 hash",
@@ -2026,7 +2116,8 @@ impl TrantorApp {
                     ui.end_row();
                 }
             });
-        if let Some(excerpt) = &item.excerpt {
+        let highlighted = self.document.show(ui, &self.state, item);
+        if !highlighted && let Some(excerpt) = &item.excerpt {
             ui.add_space(6.0);
             egui::Frame::new()
                 .fill(ui.visuals().faint_bg_color)
@@ -2047,10 +2138,20 @@ impl TrantorApp {
                         })
                         .strong(),
                     );
-                    ui.label(format!("…{excerpt}…"));
+                    if item.match_kind == Some(MatchKind::Semantic)
+                        && self.document.prefs.highlights
+                    {
+                        ui.label(
+                            RichText::new(excerpt)
+                                .background_color(Color32::from_rgb(201, 226, 255))
+                                .color(Color32::from_rgb(15, 45, 78)),
+                        );
+                    } else {
+                        ui.label(format!("…{excerpt}…"));
+                    }
                 });
         }
-        self.exact_count(ui, item);
+
         if let Some((id, Some((what, by_model)))) = &self.state.detected
             && *id == item.file_id
         {
@@ -2201,68 +2302,6 @@ impl TrantorApp {
                     .selectable(true),
             );
         }
-    }
-
-    /// "budget appears 3 times" for a file in an exact-words tab.
-    fn exact_count(&self, ui: &mut egui::Ui, item: &ListItem) {
-        let Some((id, Some(m))) = &self.state.matches else {
-            return;
-        };
-        if *id != item.file_id {
-            return;
-        }
-        let query = self
-            .state
-            .current_tab()
-            .map(|t| t.query.clone())
-            .unwrap_or_default();
-        let times = m.times();
-        ui.add_space(6.0);
-        egui::Frame::new()
-            .fill(section_color(SearchSection::Content).gamma_multiply(0.18))
-            .stroke(Stroke::new(1.0, section_color(SearchSection::Content)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(with_thousands(times))
-                            .size(22.0)
-                            .strong()
-                            .color(section_color(SearchSection::Content)),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "exact match{} of \"{query}\" in this file",
-                            if times == 1 { "" } else { "es" }
-                        ))
-                        .strong(),
-                    );
-                });
-                if m.words.len() > 1 {
-                    let each = m
-                        .words
-                        .iter()
-                        .map(|(w, n)| format!("{w} ×{}", with_thousands(*n)))
-                        .collect::<Vec<_>>()
-                        .join(",  ");
-                    let lead = if m.phrase.unwrap_or(0) > 0 {
-                        "As a phrase; each word:"
-                    } else {
-                        "Not as a phrase; each word:"
-                    };
-                    ui.label(RichText::new(format!("{lead} {each}")).weak());
-                }
-                if !m.places.is_empty() {
-                    let shown: Vec<_> = m.places.iter().take(12).cloned().collect();
-                    let more = m.places.len().saturating_sub(shown.len());
-                    let mut t = format!("Found on {}", shown.join(", "));
-                    if more > 0 {
-                        t.push_str(&format!(" and {more} more"));
-                    }
-                    ui.label(RichText::new(t).weak());
-                }
-            });
     }
 
     fn preview_facts(&self, ui: &mut egui::Ui, item: &ListItem) {
@@ -3053,6 +3092,8 @@ impl TrantorApp {
         );
         ui.add_space(10.0);
         let paused = self.state.is_paused();
+        settings_card(ui, |ui| self.document.settings(ui, self.state.local_app()));
+        ui.add_space(8.0);
         settings_card(ui, |ui| {
             egui::Grid::new("indexing_grid")
                 .num_columns(2)
@@ -3269,7 +3310,7 @@ impl TrantorApp {
                 .show(ui, |ui| {
                     ui.label(RichText::new("Status").weak());
                     ui.label(match &st.state {
-                        SemanticState::Off => "Off (searching names and exact words only)",
+                        SemanticState::Off => "Off (searching names and exact text only)",
                         SemanticState::Downloading { .. } => "Downloading",
                         SemanticState::Loading => "Getting ready",
                         SemanticState::Ready => "On",
@@ -3328,9 +3369,10 @@ impl TrantorApp {
                 SemanticState::Ready | SemanticState::Off | SemanticState::Failed(_)
             );
             if idle
+                && st.model_name.as_deref() != Some("Multilingual E5 small")
                 && st.installed
                 && ui
-                    .button("Download the model again")
+                    .button("Download English BGE again")
                     .on_hover_text(
                         "Delete the built-in model on this computer and download a fresh copy \
                          (about 134 MB). Search by meaning returns when it is done.",
@@ -3342,6 +3384,31 @@ impl TrantorApp {
         });
         ui.add_space(10.0);
         ui.separator();
+        if !busy && st.state != SemanticState::Unavailable {
+            ui.strong("Multilingual search");
+            ui.label("Find documents in another language with Multilingual E5 small. Switching models builds a separate local index.");
+            if st.model_name.as_deref() == Some("Multilingual E5 small") {
+                if ui
+                    .button(if st.installed {
+                        "Use English BGE"
+                    } else {
+                        "Download English BGE (134 MB)"
+                    })
+                    .clicked()
+                {
+                    self.state.download_model();
+                }
+            } else if ui
+                .button("Use multilingual E5 · download if needed (487 MB)")
+                .on_hover_text(
+                    "Downloads from Hugging Face only if needed. Documents stay on this computer.",
+                )
+                .clicked()
+            {
+                self.state.multilingual_model();
+            }
+            ui.separator();
+        }
         ui.label(RichText::new(semantic_copy::OWN_MODEL).weak());
         ui.horizontal(|ui| {
             ui.add(
@@ -3837,7 +3904,7 @@ impl eframe::App for TrantorApp {
         self.handle_keys(&ctx);
         self.update_facts(&ctx);
         self.state.sync_summary(false);
-        self.state.sync_matches();
+
         if self.state.ai_busy() {
             self.state.load_ai();
             ctx.request_repaint_after(Duration::from_millis(300));
@@ -3872,7 +3939,7 @@ impl eframe::App for TrantorApp {
         if let Some(item) = preview {
             egui::Panel::right("preview")
                 .resizable(true)
-                .default_size(300.0)
+                .default_size(360.0)
                 .min_size(220.0)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| self.preview(ui, &item));

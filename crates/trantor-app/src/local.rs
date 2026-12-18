@@ -56,6 +56,10 @@ struct Shared {
     store: Store,
     walker: Box<dyn RootWalker>,
     paused: AtomicBool,
+    #[cfg(all(windows, feature = "windows-documents", feature = "semantic"))]
+    paddle: Arc<crate::paddle::Engine>,
+    preview_settings: Mutex<crate::preview::Preferences>,
+    restart_ocr: AtomicBool,
     shutdown: AtomicBool,
     current: Mutex<Option<Current>>,
     progress: Mutex<Arc<ScanProgress>>,
@@ -170,9 +174,14 @@ impl LocalApp {
         #[cfg(feature = "semantic")]
         let filetypes = Arc::new(crate::filetype::model::Engine::new(models_dir.clone()));
         #[cfg(feature = "semantic")]
-        let semantic = Arc::new(crate::semantic::Engine::new(&store, models_dir));
+        let semantic = Arc::new(crate::semantic::Engine::new(&store, models_dir.clone()));
         let start_paused = matches!(store.setting(PAUSED_SETTING), Ok(Some(_)));
+        let preview_settings = Mutex::new(crate::preview::Preferences::load(&store)?);
         let shared = Arc::new(Shared {
+            #[cfg(all(windows, feature = "windows-documents", feature = "semantic"))]
+            paddle: crate::paddle::Engine::new(models_dir),
+            preview_settings,
+            restart_ocr: AtomicBool::new(true),
             #[cfg(feature = "semantic")]
             semantic,
             #[cfg(feature = "semantic")]
@@ -286,6 +295,52 @@ impl LocalApp {
     }
 }
 
+impl LocalApp {
+    #[cfg(all(windows, feature = "windows-documents", feature = "semantic"))]
+    pub fn paddle(&self) -> &Arc<crate::paddle::Engine> {
+        &self.shared.paddle
+    }
+    pub fn preview_settings(&self) -> crate::preview::Preferences {
+        self.shared
+            .preview_settings
+            .lock()
+            .map(|s| *s)
+            .unwrap_or_default()
+    }
+    pub fn set_preview_settings(&self, prefs: crate::preview::Preferences) -> TrantorResult<()> {
+        prefs.save(&self.shared.store)?;
+        *self
+            .shared
+            .preview_settings
+            .lock()
+            .map_err(|_| TrantorError::internal("preview settings unavailable"))? = prefs;
+        self.shared.restart_ocr.store(true, Ordering::Release);
+        self.shared.notify();
+        Ok(())
+    }
+    pub fn retry_ocr(&self) -> TrantorResult<()> {
+        self.shared.store.retry_ocr()?;
+        self.shared.restart_ocr.store(true, Ordering::Release);
+        set_error(&self.shared, None);
+        self.shared.notify();
+        Ok(())
+    }
+    pub fn preview_task(
+        &self,
+        request: crate::preview::Request,
+    ) -> impl FnOnce() -> Result<crate::preview::Output, String> + Send + use<> {
+        let shared = self.shared.clone();
+        move || {
+            crate::preview::load(
+                &shared.store,
+                request,
+                #[cfg(all(windows, feature = "windows-documents", feature = "semantic"))]
+                &shared.paddle,
+            )
+        }
+    }
+}
+
 impl Drop for LocalApp {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
@@ -310,6 +365,8 @@ fn recover_interrupted(store: &Store) -> TrantorResult<()> {
 }
 
 fn worker_loop(shared: &Shared) {
+    let mut after = 0;
+    let mut next_poll = Instant::now();
     while !shared.shutdown.load(Ordering::Acquire) {
         if shared.paused.load(Ordering::Acquire) {
             // Paused means no indexing, but search by meaning should still
@@ -322,7 +379,10 @@ fn worker_loop(shared: &Shared) {
             continue;
         }
         match shared.store.lease(&shared.owner, LEASE) {
-            Ok(Some(job)) => run_job(shared, job),
+            Ok(Some(job)) => {
+                run_job(shared, job);
+                shared.restart_ocr.store(true, Ordering::Release);
+            }
             // No scan waiting: extract document text first; once that is
             // done, check files for duplicates and embed text for semantic
             // search side by side (a long duplicate check must not hold up
@@ -332,7 +392,24 @@ fn worker_loop(shared: &Shared) {
                 if n > 0 {
                     Ok(n)
                 } else {
-                    Ok(run_type_checks(shared)? + run_hashing(shared)? + run_embedding(shared)?)
+                    let n =
+                        run_type_checks(shared)? + run_hashing(shared)? + run_embedding(shared)?;
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                    if shared.restart_ocr.swap(false, Ordering::AcqRel) {
+                        after = 0;
+                        next_poll = Instant::now();
+                    }
+                    if Instant::now() < next_poll {
+                        return Ok(0);
+                    }
+                    let done = run_ocr(shared, &mut after)?;
+                    if done == 0 {
+                        after = 0;
+                        next_poll = Instant::now() + Duration::from_secs(60);
+                    }
+                    Ok(done)
                 }
             }) {
                 Ok(n) if n > 0 => {}
@@ -348,6 +425,57 @@ fn worker_loop(shared: &Shared) {
             }
         }
     }
+}
+
+fn run_ocr(shared: &Shared, after: &mut i64) -> TrantorResult<u32> {
+    let prefs = || {
+        shared
+            .preview_settings
+            .lock()
+            .map(|s| *s)
+            .unwrap_or_default()
+    };
+    let options = prefs();
+    if !(options.images || options.scans) || !crate::preview::AVAILABLE {
+        return Ok(0);
+    }
+    #[cfg(all(windows, feature = "windows-documents", feature = "semantic"))]
+    if options.paddle && !matches!(shared.paddle.status(), crate::paddle::Status::Ready) {
+        return Ok(0);
+    }
+    let Some(file) = shared
+        .store
+        .next_ocr_after(options.images, options.scans, *after)?
+    else {
+        return Ok(0);
+    };
+    let stop = || {
+        shared.shutdown.load(Ordering::Acquire)
+            || shared.paused.load(Ordering::Acquire)
+            || prefs() != options
+    };
+    if stop() {
+        return Ok(0);
+    }
+    if let Ok(mut label) = shared.reading.lock() {
+        *label = Some(format!("OCR · {}", file.file_name()));
+    }
+    let work = crate::preview::index_ocr(
+        &shared.store,
+        &file,
+        options,
+        #[cfg(all(windows, feature = "windows-documents", feature = "semantic"))]
+        &shared.paddle,
+        &stop,
+        |d| shared.sleep(d),
+    );
+    if !stop() {
+        *after = file.id.0;
+    }
+    if let Ok(mut label) = shared.reading.lock() {
+        *label = None;
+    }
+    work
 }
 
 fn run_extraction(shared: &Shared) -> TrantorResult<u32> {
@@ -1155,6 +1283,7 @@ impl AppCommands for LocalApp {
 
     fn pause_indexing(&self) -> TrantorResult<()> {
         self.shared.paused.store(true, Ordering::Release);
+        self.shared.notify();
         self.shared.cancel_current(None);
         // Remembered, so closing and reopening keeps indexing paused.
         self.shared.store.set_setting(PAUSED_SETTING, Some("1"))
@@ -1162,6 +1291,7 @@ impl AppCommands for LocalApp {
 
     fn resume_indexing(&self) -> TrantorResult<()> {
         self.shared.paused.store(false, Ordering::Release);
+        self.shared.restart_ocr.store(true, Ordering::Release);
         self.shared.notify();
         self.shared.store.set_setting(PAUSED_SETTING, None)
     }
@@ -1171,59 +1301,81 @@ impl AppCommands for LocalApp {
         query: &str,
         roots: &[RootId],
     ) -> TrantorResult<crate::SearchOverview> {
-        use crate::overview::{SectionSummary, request_for};
+        self.planned_overview(&crate::SearchPlan::literal(query, roots))
+    }
+
+    fn spelling_hint(&self, plan: &crate::SearchPlan) -> TrantorResult<Option<String>> {
+        self.shared
+            .store
+            .spelling_hint(&plan.request, plan.options, &CancelToken::new())
+    }
+
+    fn planned_overview(&self, plan: &crate::SearchPlan) -> TrantorResult<crate::SearchOverview> {
+        use crate::overview::SectionSummary;
         use crate::{CategoryCounts, SearchSection};
+        let req = &plan.request;
+        let query = &req.query;
+        let roots = &req.filters.roots;
         let store = &self.shared.store;
         if is_hash_query(query) {
             return hash_overview(store, query, roots);
         }
-        let req = request_for(query, roots);
-        let counted = |source| {
-            store.count_by_extension(&req, source).map(|rows| {
-                (
-                    CategoryCounts::from_extension_counts(&rows),
-                    crate::browse::language_counts(&rows),
-                )
-            })
-        };
-        let (name_counts, name_langs) = counted(HitSource::Names)?;
-        let (text_counts, text_langs) = counted(HitSource::Content)?;
+        let rows = store.count_by_extension_with(req, HitSource::Names, plan.options)?;
+        let name_counts = CategoryCounts::from_extension_counts(&rows);
+        let name_langs = crate::browse::language_counts(&rows);
         let mut top_req = req.clone();
         top_req.limit = crate::overview::TOP_FILES as u32;
-        let top = |source| -> TrantorResult<Vec<crate::TopFile>> {
-            let page = store.find_from(&top_req, source, &[], &CancelToken::new())?;
-            page.hits
+        let names = store.find_from_with(
+            &top_req,
+            HitSource::Names,
+            &[],
+            &CancelToken::new(),
+            plan.options,
+        )?;
+        let name_section = SectionSummary {
+            section: SearchSection::Names,
+            counts: name_counts,
+            languages: name_langs,
+            capped: false,
+            unavailable: None,
+            top: names
+                .hits
                 .into_iter()
-                .map(|hit| {
-                    let times = if source == HitSource::Content {
-                        self.exact_matches(hit.file_id, &req.query)?
-                            .map(|m| m.times())
-                    } else {
-                        None
-                    };
-                    Ok(crate::TopFile { hit, times })
-                })
-                .collect()
+                .map(|hit| crate::TopFile { hit, times: None })
+                .collect(),
         };
+        if query.is_empty() {
+            return Ok(crate::SearchOverview {
+                query: String::new(),
+                sections: vec![name_section],
+                index_incomplete: false,
+            });
+        }
+        let literal = store.find_literal_with(&top_req, &[], &CancelToken::new(), plan.options)?;
+        let text_counts = CategoryCounts::from_extension_counts(&literal.extensions);
+        let text_langs = crate::browse::language_counts(&literal.extensions);
+
+        let text_top = literal
+            .page
+            .hits
+            .into_iter()
+            .map(|hit| crate::TopFile {
+                times: literal.occurrences.get(&hit.file_id).copied(),
+                hit,
+            })
+            .collect();
         let mut sections = vec![
-            SectionSummary {
-                section: SearchSection::Names,
-                counts: name_counts,
-                languages: name_langs,
-                capped: false,
-                unavailable: None,
-                top: top(HitSource::Names)?,
-            },
+            name_section,
             SectionSummary {
                 section: SearchSection::Content,
                 counts: text_counts,
                 languages: text_langs,
                 capped: false,
                 unavailable: None,
-                top: top(HitSource::Content)?,
+                top: text_top,
             },
         ];
-        sections.push(meaning_summary(&self.shared, &req));
+        sections.push(meaning_summary(&self.shared, req));
         // Same coverage rule as ordinary search (scans, unread documents).
         let mut probe = req.clone();
         probe.limit = 1;
@@ -1240,6 +1392,14 @@ impl AppCommands for LocalApp {
         file: trantor_domain::FileId,
         query: &str,
     ) -> TrantorResult<Option<crate::MatchCount>> {
+        self.planned_matches(file, &crate::SearchPlan::literal(query, &[]))
+    }
+
+    fn planned_matches(
+        &self,
+        file: trantor_domain::FileId,
+        plan: &crate::SearchPlan,
+    ) -> TrantorResult<Option<crate::MatchCount>> {
         let chunks = self.shared.store.file_chunks(file)?;
         if chunks.is_empty() {
             return Ok(None);
@@ -1248,7 +1408,11 @@ impl AppCommands for LocalApp {
             .iter()
             .map(|(c, _)| (c.text.as_str(), &c.provenance))
             .collect();
-        Ok(Some(crate::overview::count_matches(query, &parts)))
+        Ok(Some(crate::overview::matches_with(
+            &plan.request.query,
+            &parts,
+            plan.options,
+        )))
     }
 
     fn search_section(
@@ -1258,8 +1422,18 @@ impl AppCommands for LocalApp {
         section: crate::SearchSection,
         category: Option<FileCategory>,
     ) -> TrantorResult<SearchPage> {
+        self.planned_section(&crate::SearchPlan::literal(query, roots), section, category)
+    }
+
+    fn planned_section(
+        &self,
+        plan: &crate::SearchPlan,
+        section: crate::SearchSection,
+        category: Option<FileCategory>,
+    ) -> TrantorResult<SearchPage> {
         use crate::SearchSection;
-        use crate::overview::request_for;
+        let query = &plan.request.query;
+        let roots = &plan.request.filters.roots;
         let store = &self.shared.store;
         if section == SearchSection::Hash || is_hash_query(query) {
             let hits: Vec<_> = match crate::parse_sha256(query) {
@@ -1278,7 +1452,7 @@ impl AppCommands for LocalApp {
             };
             return Ok(crate::overview::keep_category(page, category));
         }
-        let mut req = request_for(query, roots);
+        let mut req = plan.request.clone();
         let source = match section {
             // A hash search returned above.
             SearchSection::Names | SearchSection::Hash => HitSource::Names,
@@ -1301,10 +1475,30 @@ impl AppCommands for LocalApp {
             None => {}
             Some(FileCategory::Others) => exclude = FileCategory::all_known_extensions(),
             Some(c) => {
-                req.filters.extensions = c.extensions().iter().map(|e| (*e).to_owned()).collect();
+                if req.filters.extensions.is_empty() {
+                    req.filters.extensions =
+                        c.extensions().iter().map(|e| (*e).to_owned()).collect();
+                } else {
+                    req.filters
+                        .extensions
+                        .retain(|e| c.extensions().contains(&e.as_str()));
+                    if req.filters.extensions.is_empty() {
+                        return Ok(SearchPage {
+                            hits: vec![],
+                            total: Some(0),
+                            mode_used: req.mode,
+                            index_incomplete: false,
+                        });
+                    }
+                }
             }
         }
-        store.find_from(&req, source, &exclude, &CancelToken::new())
+        if source == HitSource::Content {
+            return Ok(store
+                .find_literal_with(&req, &exclude, &CancelToken::new(), plan.options)?
+                .page);
+        }
+        store.find_from_with(&req, source, &exclude, &CancelToken::new(), plan.options)
     }
 
     fn is_paused(&self) -> bool {
@@ -1319,6 +1513,15 @@ impl AppCommands for LocalApp {
     #[cfg(feature = "semantic")]
     fn download_semantic_model(&self) -> TrantorResult<()> {
         self.shared.semantic.start_download()?;
+        self.shared.notify();
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic")]
+    fn use_multilingual_model(&self) -> TrantorResult<()> {
+        self.shared
+            .semantic
+            .start_builtin(&trantor_embed::catalog::MULTILINGUAL_E5)?;
         self.shared.notify();
         Ok(())
     }

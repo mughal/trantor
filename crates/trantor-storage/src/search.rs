@@ -17,6 +17,7 @@
 //! break on BM25, shorter name, then path, then id, so pagination is stable.
 //! Content hits carry a short excerpt and the page/slide/sheet it came from.
 
+use crate::TextOptions;
 use crate::clock::timestamp_to_ns;
 use crate::codec::u64_col;
 use crate::files::{FILE_COLUMN_COUNT, FILE_COLUMNS, row_to_file};
@@ -26,6 +27,7 @@ use crate::store::Store;
 use crate::to_err;
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
+use std::collections::BTreeMap;
 use trantor_domain::ports::SearchRepository;
 use trantor_domain::{
     CancelToken, ChunkId, MatchKind, Provenance, SearchHit, SearchMode, SearchPage, SearchRequest,
@@ -53,7 +55,21 @@ fn fts_phrase(term: &str) -> String {
 }
 
 pub(crate) fn build(request: &SearchRequest) -> TrantorResult<Query> {
-    let folded = normalize_key(request.query.trim(), true);
+    build_with(request, TextOptions::default())
+}
+
+fn build_with(request: &SearchRequest, options: TextOptions) -> TrantorResult<Query> {
+    let custom = options.ignore_accents || options.match_case;
+    let path = normalize_key(request.query.trim(), !options.match_case);
+    let folded = if custom {
+        TextOptions {
+            flexible_spaces: false,
+            ..options
+        }
+        .key(&path)
+    } else {
+        path
+    };
     let terms: Vec<String> = folded.split_whitespace().map(str::to_owned).collect();
     let f = &request.filters;
 
@@ -99,7 +115,7 @@ pub(crate) fn build(request: &SearchRequest) -> TrantorResult<Query> {
         .filter(|t| t.chars().count() >= MIN_FTS_TERM_CHARS)
         .map(|t| fts_phrase(t))
         .collect();
-    if !fts.is_empty() {
+    if !custom && !fts.is_empty() {
         conds
             .push("f.id IN (SELECT rowid FROM files_name_fts WHERE files_name_fts MATCH ?)".into());
         params.push(Value::Text(fts.join(" AND ")));
@@ -129,7 +145,21 @@ pub(crate) fn build(request: &SearchRequest) -> TrantorResult<Query> {
              AND instr(substr(f.name_key, length(?) + 2), '.') = 0) THEN 0 \
          WHEN {name_terms} THEN 1 ELSE 2 END"
     );
-    let name_conds = conds.split_off(filter_count);
+    let mut name_conds = conds.split_off(filter_count);
+    let mut rank_sql = rank_sql;
+    if custom {
+        let key = |column: &str| {
+            format!(
+                "search_key({column},{},{})",
+                u8::from(options.ignore_accents),
+                u8::from(options.match_case)
+            )
+        };
+        for cond in &mut name_conds {
+            *cond = cond.replace("f.rel_key", &key("f.rel_path"));
+        }
+        rank_sql = rank_sql.replace("f.name_key", &key("f.name"));
+    }
     let name_params = params.split_off(filter_params_len);
     Ok(Query {
         filter_sql: conds.join(" AND "),
@@ -377,6 +407,20 @@ fn source_cte(q: &Query, source: HitSource) -> Option<(String, Vec<Value>)> {
     }
 }
 
+// A filter-only search lists eligible names without a text predicate.
+fn validate_section(request: &SearchRequest, source: HitSource) -> TrantorResult<()> {
+    if source == HitSource::Names
+        && request.query.is_empty()
+        && (!request.filters.extensions.is_empty()
+            || request.filters.modified_after.is_some()
+            || request.filters.modified_before.is_some())
+        && (1..=SearchRequest::MAX_LIMIT).contains(&request.limit)
+    {
+        return Ok(());
+    }
+    request.validate()
+}
+
 /// Add "extension not in this list" to the shared filter (the "Others"
 /// file type). Files without an extension are kept.
 fn exclude_extensions_into(q: &mut Query, exclude: &[String]) {
@@ -402,9 +446,26 @@ impl Store {
         exclude_extensions: &[String],
         cancel: &CancelToken,
     ) -> TrantorResult<SearchPage> {
-        request.validate()?;
+        self.find_from_with(
+            request,
+            source,
+            exclude_extensions,
+            cancel,
+            TextOptions::default(),
+        )
+    }
+
+    pub fn find_from_with(
+        &self,
+        request: &SearchRequest,
+        source: HitSource,
+        exclude_extensions: &[String],
+        cancel: &CancelToken,
+        options: TextOptions,
+    ) -> TrantorResult<SearchPage> {
+        validate_section(request, source)?;
         cancel.check()?;
-        let mut q = build(request)?;
+        let mut q = build_with(request, options)?;
         exclude_extensions_into(&mut q, exclude_extensions);
         let mode_used = match source {
             HitSource::Names => SearchMode::Filename,
@@ -492,8 +553,17 @@ impl Store {
         request: &SearchRequest,
         source: HitSource,
     ) -> TrantorResult<Vec<(Option<String>, u64)>> {
-        request.validate()?;
-        let q = build(request)?;
+        self.count_by_extension_with(request, source, TextOptions::default())
+    }
+
+    pub fn count_by_extension_with(
+        &self,
+        request: &SearchRequest,
+        source: HitSource,
+        options: TextOptions,
+    ) -> TrantorResult<Vec<(Option<String>, u64)>> {
+        validate_section(request, source)?;
+        let q = build_with(request, options)?;
         let Some((cte, params)) = source_cte(&q, source) else {
             return Ok(Vec::new());
         };
@@ -561,5 +631,171 @@ fn excerpt(
             (Some(text).filter(|t| !t.is_empty()), Some(prov))
         }
         None => (None, None),
+    })
+}
+
+/// Literal results and type facets collected in the same pass.
+#[derive(Debug)]
+pub struct LiteralResults {
+    pub page: SearchPage,
+    pub extensions: Vec<(Option<String>, u64)>,
+    /// Non-overlapping literal occurrences for each returned file.
+    pub occurrences: BTreeMap<trantor_domain::FileId, u64>,
+}
+
+impl Store {
+    /// Search extracted text without treating punctuation as query syntax.
+    /// FTS word tokenization cannot represent arbitrary substrings. Stream
+    /// filtered chunks once and fetch file metadata only for the requested page.
+    pub fn find_literal(
+        &self,
+        request: &SearchRequest,
+        exclude: &[String],
+        cancel: &CancelToken,
+    ) -> TrantorResult<LiteralResults> {
+        self.find_literal_with(request, exclude, cancel, TextOptions::default())
+    }
+
+    pub fn find_literal_with(
+        &self,
+        request: &SearchRequest,
+        exclude: &[String],
+        cancel: &CancelToken,
+        options: TextOptions,
+    ) -> TrantorResult<LiteralResults> {
+        request.validate()?;
+        cancel.check()?;
+        let needle = options.key(request.query.trim());
+        if needle.is_empty() {
+            return Err(trantor_domain::TrantorError::new(
+                trantor_domain::ErrorKind::InvalidInput,
+                "Enter searchable text",
+            ));
+        }
+        let mut q = build(request)?;
+        exclude_extensions_into(&mut q, exclude);
+        self.read(|conn| literal_page(conn, &q, request, cancel, &needle, options))
+    }
+}
+
+fn literal_page(
+    conn: &rusqlite::Connection,
+    q: &Query,
+    request: &SearchRequest,
+    cancel: &CancelToken,
+    needle: &str,
+    options: TextOptions,
+) -> TrantorResult<LiteralResults> {
+    // A word after a space must begin a token, even when either end
+    // of the query lies inside a longer word. FTS only narrows candidates.
+    let anchor = needle
+        .split(' ')
+        .skip(1)
+        // SQLite unicode61 does not expand ß or ligatures like ﬃ.
+        // Stop before possible expansions into ASCII (ss, st, ff, fi, fl).
+        .map(|word| word.split(['s', 'f']).next().unwrap_or_default())
+        .filter(|word| word.len() >= 2 && word.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .max_by_key(|word| word.len())
+        .filter(|_| !options.ignore_accents)
+        .map(|word| Value::Text(format!("{}*", fts_phrase(word))));
+    let prefilter = if anchor.is_some() {
+        " AND c.id IN (SELECT rowid FROM fts_chunks WHERE fts_chunks MATCH ?)"
+    } else {
+        ""
+    };
+    let filter = &q.filter_sql;
+    let sql = format!(
+        "SELECT f.id, {TYPE_KEY_SQL}, c.id, c.text FROM files f
+         JOIN roots r ON r.id = f.root_id
+         JOIN extraction_runs er ON er.file_id = f.id
+         JOIN chunks c ON c.extraction_run_id = er.id WHERE {filter}{prefilter}"
+    );
+    let mut stmt = conn.prepare_cached(&sql).map_err(to_err)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(
+            q.filter_params.iter().chain(anchor.iter()),
+        ))
+        .map_err(to_err)?;
+    let mut matches = BTreeMap::new();
+    let mut extensions = BTreeMap::new();
+    while let Some(row) = rows.next().map_err(to_err)? {
+        cancel.check()?;
+        let text: String = row.get(3).map_err(to_err)?;
+        let n = options.key(&text).matches(needle).count();
+        if n == 0 {
+            continue;
+        }
+        let id: i64 = row.get(0).map_err(to_err)?;
+        let chunk: i64 = row.get(2).map_err(to_err)?;
+        let entry = matches.entry(id).or_insert((0usize, chunk));
+        if entry.0 == 0 {
+            let ext: Option<String> = row.get(1).map_err(to_err)?;
+            *extensions.entry(ext).or_insert(0u64) += 1;
+        }
+        entry.0 += n;
+        entry.1 = entry.1.min(chunk);
+    }
+    let mut ranked: Vec<_> = matches.into_iter().collect();
+    ranked.sort_by_key(|&(id, (count, _))| (std::cmp::Reverse(count), id));
+    let total = Some(ranked.len() as u64);
+    let mut hits = Vec::new();
+    let mut details = conn.prepare_cached(&format!(
+                "SELECT {FILE_COLUMNS}, f.name, c.text, c.byte_start, c.byte_end, c.page, c.slide, c.sheet
+                 FROM files f JOIN roots r ON r.id = f.root_id
+                 JOIN extraction_runs er ON er.file_id = f.id JOIN chunks c ON c.extraction_run_id = er.id
+                 WHERE f.id = ? AND c.id = ? AND {filter}")).map_err(to_err)?;
+    let mut occurrences = BTreeMap::new();
+    for (id, (count, chunk)) in ranked
+        .into_iter()
+        .skip(request.offset as usize)
+        .take(request.limit as usize)
+    {
+        cancel.check()?;
+        let params = [Value::Integer(id), Value::Integer(chunk)];
+        let mut rows = details
+            .query(rusqlite::params_from_iter(
+                params.iter().chain(q.filter_params.iter()),
+            ))
+            .map_err(to_err)?;
+        let Some(row) = rows.next().map_err(to_err)? else {
+            continue;
+        };
+        let file = row_to_file(row)?;
+        occurrences.insert(file.id, count as u64);
+        let i = FILE_COLUMN_COUNT;
+        let text: String = row.get(i + 1).map_err(to_err)?;
+        let excerpt = options.excerpt(&text, needle);
+        hits.push(SearchHit {
+            detected_type: file.detected_type,
+            file_id: file.id,
+            root_id: file.root_id,
+            path: file.path,
+            display_path: file.display_path,
+            file_name: row.get(i).map_err(to_err)?,
+            modified_at: file.modified_at,
+            size_bytes: file.size_bytes,
+            state: file.state,
+            match_kind: MatchKind::Content,
+            score: 1.0,
+            chunk_id: Some(ChunkId(chunk)),
+            excerpt: Some(excerpt),
+            provenance: Some(Provenance {
+                byte_start: row.get::<_, i64>(i + 2).map_err(to_err)?.max(0) as u64,
+                byte_end: row.get::<_, i64>(i + 3).map_err(to_err)?.max(0) as u64,
+                page: row.get(i + 4).map_err(to_err)?,
+                slide: row.get(i + 5).map_err(to_err)?,
+                sheet: row.get(i + 6).map_err(to_err)?,
+            }),
+        });
+    }
+    Ok(LiteralResults {
+        page: SearchPage {
+            hits,
+            total,
+            mode_used: SearchMode::Keyword,
+            index_incomplete: false,
+        },
+        occurrences,
+        extensions: extensions.into_iter().collect(),
     })
 }

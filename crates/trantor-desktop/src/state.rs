@@ -272,6 +272,8 @@ fn relative_to_root(path: &std::path::Path, root: RootId, roots: &[ScanRoot]) ->
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatTurn {
     pub query: String,
+    pub plan: trantor_app::SearchPlan,
+    pub suggestion: Option<String>,
     /// Folder searched (`None` = all folders), named for the reply.
     pub root: Option<RootId>,
     pub scope: String,
@@ -285,6 +287,7 @@ pub struct ChatTurn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultTab {
     pub id: u32,
+    pub plan: trantor_app::SearchPlan,
     pub query: String,
     pub root: Option<RootId>,
     pub section: SearchSection,
@@ -327,6 +330,9 @@ pub struct DesktopState<A: AppCommands> {
     /// Folder selected in the navigation pane; `None` = all folders.
     pub root_filter: Option<RootId>,
     pub query: String,
+    pub options: trantor_app::TextOptions,
+    pub interpret_filters: bool,
+    pub offset: time::UtcOffset,
     pub items: Vec<ListItem>,
     pub total: u64,
     pub order: BrowseOrder,
@@ -409,6 +415,12 @@ pub struct DesktopState<A: AppCommands> {
     pub recycle_result: Option<Result<RecycleReport, String>>,
 }
 
+impl DesktopState<trantor_app::LocalApp> {
+    pub fn local_app(&self) -> &trantor_app::LocalApp {
+        &self.app
+    }
+}
+
 impl<A: AppCommands> DesktopState<A> {
     pub fn new(app: A) -> Self {
         Self::with_suggestions(
@@ -431,6 +443,9 @@ impl<A: AppCommands> DesktopState<A> {
             view: View::Dashboard,
             root_filter: None,
             query: String::new(),
+            options: trantor_app::TextOptions::default(),
+            interpret_filters: true,
+            offset: time::UtcOffset::UTC,
             items: Vec::new(),
             total: 0,
             order: BrowseOrder::Recent,
@@ -522,6 +537,15 @@ impl<A: AppCommands> DesktopState<A> {
         self.error = None;
         self.model_ready_note = false;
         if self.report(self.app.download_semantic_model()).is_some() {
+            self.awaiting_model = true;
+        }
+        self.load_semantic();
+    }
+
+    pub fn multilingual_model(&mut self) {
+        self.error = None;
+        self.model_ready_note = false;
+        if self.report(self.app.use_multilingual_model()).is_some() {
             self.awaiting_model = true;
         }
         self.load_semantic();
@@ -891,15 +915,15 @@ impl<A: AppCommands> DesktopState<A> {
         let tab = self
             .current_tab()
             .filter(|t| t.section == SearchSection::Content)
-            .map(|t| t.query.clone());
-        let (Some(query), Some(id)) = (tab, self.selected_item().map(|i| i.file_id)) else {
+            .map(|t| t.plan.clone());
+        let (Some(plan), Some(id)) = (tab, self.selected_item().map(|i| i.file_id)) else {
             self.matches = None;
             return;
         };
         if self.matches.as_ref().is_some_and(|(f, _)| *f == id) {
             return;
         }
-        let m = self.app.exact_matches(id, &query).ok().flatten();
+        let m = self.app.planned_matches(id, &plan).ok().flatten();
         self.matches = Some((id, m));
     }
 
@@ -1189,9 +1213,36 @@ impl<A: AppCommands> DesktopState<A> {
             return;
         }
         let roots: Vec<RootId> = self.root_filter.into_iter().collect();
-        let result = self.app.search_overview(&q, &roots).map_err(|e| e.message);
+        let plan = if self.interpret_filters {
+            trantor_app::SearchPlan::parse(
+                &q,
+                &roots,
+                self.options,
+                time::OffsetDateTime::now_utc().to_offset(self.offset),
+            )
+        } else {
+            let mut p = trantor_app::SearchPlan::literal(&q, &roots);
+            p.options = self.options;
+            p
+        };
+        let result = self.app.planned_overview(&plan).map_err(|e| e.message);
+        let suggestion = if result.as_ref().is_ok_and(|o| {
+            o.section(SearchSection::Hash).is_none()
+                && [SearchSection::Names, SearchSection::Content]
+                    .iter()
+                    .all(|&s| o.section(s).is_none_or(|c| c.total() == 0))
+        }) {
+            self.app.spelling_hint(&plan).unwrap_or_else(|e| {
+                self.error = Some(e.message);
+                None
+            })
+        } else {
+            None
+        };
         self.chat.push(ChatTurn {
             query: q,
+            plan,
+            suggestion,
             root: self.root_filter,
             scope: self.scope_name(self.root_filter),
             result,
@@ -1206,6 +1257,21 @@ impl<A: AppCommands> DesktopState<A> {
         self.view = View::Search;
         self.items.clear();
         self.selected = None;
+    }
+
+    /// Rerun only after a click, preserving the original scope and date range.
+    pub fn accept_suggestion(&mut self, index: usize) {
+        let Some(mut turn) = self.chat.get(index).cloned() else {
+            return;
+        };
+        let Some(word) = turn.suggestion.take() else {
+            return;
+        };
+        turn.plan.request.query = word.clone();
+        turn.query = word;
+        turn.asked_ai = false;
+        turn.result = self.app.planned_overview(&turn.plan).map_err(|e| e.message);
+        self.chat.push(turn);
     }
 
     /// Forget the conversation (result tabs stay open).
@@ -1226,7 +1292,11 @@ impl<A: AppCommands> DesktopState<A> {
         };
         let (query, root) = (t.query.clone(), t.root);
         let id = if let Some(tab) = self.tabs.iter().find(|x| {
-            x.query == query && x.root == root && x.section == section && x.category == category
+            x.query == query
+                && x.plan == t.plan
+                && x.root == root
+                && x.section == section
+                && x.category == category
         }) {
             tab.id
         } else {
@@ -1234,6 +1304,7 @@ impl<A: AppCommands> DesktopState<A> {
             self.next_tab += 1;
             self.tabs.push(ResultTab {
                 id,
+                plan: t.plan.clone(),
                 query,
                 root,
                 section,
@@ -1261,6 +1332,7 @@ impl<A: AppCommands> DesktopState<A> {
         }
         self.save_tab_selection();
         self.view = View::Results(id);
+        self.matches = None;
         self.selected = None;
         self.load_tab(id);
         let keep = self
@@ -1307,10 +1379,9 @@ impl<A: AppCommands> DesktopState<A> {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id).cloned() else {
             return;
         };
-        let roots: Vec<RootId> = tab.root.into_iter().collect();
         match self
             .app
-            .search_section(&tab.query, &roots, tab.section, tab.category)
+            .planned_section(&tab.plan, tab.section, tab.category)
         {
             Ok(page) => {
                 self.total = page.total.unwrap_or(page.hits.len() as u64);
@@ -1543,6 +1614,14 @@ impl<A: AppCommands> DesktopState<A> {
                 self.health.scan_discovered
             );
         }
+        if let Some(ocr) = self
+            .health
+            .reading
+            .as_deref()
+            .filter(|s| s.starts_with("OCR · "))
+        {
+            return ocr.to_owned();
+        }
         if self.health.documents_pending > 0 {
             let left = self.health.documents_pending;
             let done = self.health.reading_done;
@@ -1636,6 +1715,20 @@ mod tests {
         assert_eq!(s.view, View::Dashboard);
         assert_eq!(s.counts.sheets, 2, "the missing 2019 budget is not counted");
         assert!(!s.recent.is_empty());
+    }
+
+    #[test]
+    fn tabs_remember_match_options() {
+        let mut s = state();
+        for case in [false, true] {
+            s.options.match_case = case;
+            s.query = "budget".into();
+            s.run_search();
+            s.open_results(s.chat.len() - 1, SearchSection::Names, None);
+        }
+        assert_eq!(s.tabs.len(), 2);
+        assert!(!s.tabs[0].plan.options.match_case);
+        assert!(s.tabs[1].plan.options.match_case);
     }
 
     #[test]

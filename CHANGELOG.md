@@ -5,6 +5,29 @@ below `0.1.0` carry no compatibility promise.
 
 ## [Unreleased]
 
+- Offer an optional verified English PaddleOCR download in Indexing settings.
+  Windows OCR remains the default. Engine selection keeps existing indexed text.
+
+- Navigate highlighted passages with F3 and Shift+F3. Render and zoom
+  Windows PDF pages on demand, with optional OCR word overlays.
+- Add opt-in, paced Windows OCR for images and scanned PDFs. Settings
+  persist locally. Pausing indexing also pauses recognition between pages.
+
+- Suggest nearby spellings from the selected scope and optionally ignore
+  Latin accents in names and text.
+- Allow flexible whitespace in text and interpret common English file-type
+  and date filters locally. Result tabs remember the filters.
+- Add opt-in Multilingual E5 small with a separate vector namespace and
+  a Match case option for names and text.
+
+- Exact text and semantic queries now use Unicode case folding. Original
+  document text, model prefixes and stored vectors are unchanged.
+
+- Desktop search now separates names and paths, literal text and similar
+  meaning. Added clickable examples, match counts and section-specific
+  guidance for empty results. Existing indexes work without a rebuild.
+- Duplicate groups now appear in descending copy count, then file size.
+
 ## [0.0.7] — 2026-12-13
 
 ### Added

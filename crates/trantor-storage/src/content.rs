@@ -202,6 +202,51 @@ impl Store {
         })
     }
 
+    /// One OCR candidate at a time. Metadata-only image types become
+    /// eligible by opt-in, never bypassing the root's own extension policy.
+    pub fn next_ocr(&self, images: bool, pdfs: bool) -> TrantorResult<Option<FileRecord>> {
+        self.next_ocr_after(images, pdfs, 0)
+    }
+
+    /// Seek by primary key instead of rescanning every completed file.
+    pub fn next_ocr_after(
+        &self,
+        images: bool,
+        pdfs: bool,
+        after: i64,
+    ) -> TrantorResult<Option<FileRecord>> {
+        self.read(|conn| {
+            let sql=format!("SELECT {FILE_COLUMNS} FROM files f JOIN roots r ON r.id=f.root_id
+                WHERE f.id > ?3 AND f.state='present' AND r.state NOT IN ('offline','inaccessible')
+                  AND f.size <= json_extract(r.policy_json,'$.max_content_bytes')
+                  AND (json_array_length(r.policy_json,'$.content_extensions')=0 OR
+                       f.ext IN (SELECT lower(value) FROM json_each(r.policy_json,'$.content_extensions')))
+                  AND ((?1 AND f.ext IN ('png','jpg','jpeg','bmp','tif','tiff')
+                    AND (f.skip_reason IS NULL OR f.skip_reason='metadata only: file type')
+                    AND f.extract_status='pending')
+                    OR (?2 AND f.ext='pdf' AND f.skip_reason IS NULL AND f.extract_status='extracted'
+                    AND EXISTS (SELECT 1 FROM extraction_runs er WHERE er.file_id=f.id
+                       AND er.extractor_id NOT IN ('windows-ocr','paddle-ocr-en')
+                       AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.extraction_run_id=er.id))))
+                ORDER BY f.id LIMIT 1");
+            let mut stmt=conn.prepare_cached(&sql).map_err(to_err)?;
+            let mut rows=stmt.query(params![images,pdfs,after]).map_err(to_err)?;
+            rows.next().map_err(to_err)?.map(row_to_file).transpose()
+        })
+    }
+
+    pub fn retry_ocr(&self) -> TrantorResult<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE files SET extract_status='pending',extract_detail=NULL,stage_error=NULL
+                WHERE extract_status='failed' AND extract_detail LIKE 'OCR failed:%'",
+                [],
+            )
+            .map_err(to_err)?;
+            Ok(())
+        })
+    }
+
     /// Record that `file` could not be (or was deliberately not) extracted,
     /// with a short reason. Same staleness rule as [`Self::save_extraction`].
     pub fn mark_extraction(

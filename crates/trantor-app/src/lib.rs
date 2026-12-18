@@ -16,7 +16,13 @@ pub mod filetype;
 pub mod local;
 pub mod mock;
 pub mod overview;
+#[cfg(all(windows, feature = "windows-documents", feature = "semantic"))]
+pub mod paddle;
 pub mod paths;
+pub mod preview;
+mod query;
+pub use query::SearchPlan;
+pub use trantor_storage::TextOptions;
 pub mod scan;
 #[cfg(feature = "semantic")]
 pub mod semantic;
@@ -221,7 +227,7 @@ pub trait AppCommands: Send + Sync {
     /// all. Grows while files are still being checked (`pending`).
     fn duplicate_counts(&self, root: Option<RootId>) -> TrantorResult<DuplicateCounts>;
     /// Files that have a byte-identical copy within the request's root and
-    /// category, copies of each set adjacent, largest files first.
+    /// category, copies of each set adjacent, most copies first.
     fn list_duplicates(&self, request: &BrowseRequest) -> TrantorResult<DuplicatePage>;
     fn index_health(&self) -> TrantorResult<IndexHealth>;
     /// How many files match `query` as a file name, as exact words inside
@@ -233,6 +239,33 @@ pub trait AppCommands: Send + Sync {
             .then(|| "Search by meaning is off".to_owned());
         Ok(overview::from_combined(query, &page, meaning))
     }
+    fn planned_overview(&self, plan: &SearchPlan) -> TrantorResult<SearchOverview> {
+        self.search_overview(&plan.request.query, &plan.request.filters.roots)
+    }
+    fn planned_section(
+        &self,
+        plan: &SearchPlan,
+        section: SearchSection,
+        category: Option<FileCategory>,
+    ) -> TrantorResult<SearchPage> {
+        self.search_section(
+            &plan.request.query,
+            &plan.request.filters.roots,
+            section,
+            category,
+        )
+    }
+    fn planned_matches(
+        &self,
+        file: trantor_domain::FileId,
+        plan: &SearchPlan,
+    ) -> TrantorResult<Option<MatchCount>> {
+        self.exact_matches(file, &plan.request.query)
+    }
+    fn spelling_hint(&self, _plan: &SearchPlan) -> TrantorResult<Option<String>> {
+        Ok(None)
+    }
+
     /// How often the words of `query` occur in the text of one file (for
     /// the preview of an exact-words match). `None` when its text is not
     /// in the index.
@@ -380,6 +413,11 @@ pub trait AppCommands: Send + Sync {
     }
     /// Stop a download in progress.
     fn cancel_semantic_download(&self) {}
+    fn use_multilingual_model(&self) -> TrantorResult<()> {
+        Err(trantor_domain::TrantorError::unsupported(
+            "Multilingual search is unavailable in this build",
+        ))
+    }
     /// Use the user's own ONNX embedding model from a folder (`model.onnx`,
     /// `tokenizer.json`, optional `trantor-model.json`).
     fn use_semantic_model_folder(&self, _folder: &Path) -> TrantorResult<()> {

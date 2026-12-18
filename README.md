@@ -81,33 +81,140 @@ background and can be paused; a pause is remembered when you close Trantor,
 so it opens paused with a **Resume indexing** button. The footer shows what
 it is doing and how many files it has seen.
 
-**Search** (left pane, or Ctrl+K) is its own panel that works like a chat:
-type in the box at the bottom and press Enter. Each search is answered with
-cards in three groups: file name matches, exact words inside files, and
-close matches by meaning (files about the same thing), each its own list and
-split by type ("11 Docs, 3 Sheets, 4 Images"); a file can be in more than one
-list. Click a card to open a tab with those files and a preview pane (for
-exact words, the preview says how many times they occur in the file and on
-which pages); right-click a file to open
-it with its default app, choose another app (Windows), show it in Explorer
-or copy its path.
+**Search** (Ctrl+K) shows three independent lists. Type a query or click an
+example, then press Enter. A file can appear in more than one list.
+
+- **Names & paths** finds the query words in file names and folders.
+- **Exact text** finds a literal substring in an indexed passage. Paste a
+  sentence directly, without adding quotes. Case is ignored. Word order,
+  punctuation and internal spaces matter. For example, `INV-42` also finds
+  `inv-42` inside a longer reference and skips `INV 42`. Files with more
+  occurrences appear first. Open a result to see its count and locations.
+- **Similar meaning** finds related passages when a local model is ready.
+  Uppercase, lowercase and mixed-case queries produce the same model input.
+
+### Search options
+
+If a single word such as `reciept` has no name or text results, click
+**Did you mean** to try a spelling from indexed names or text in the same
+scope. Suggestions allow one added, missing, substituted or swapped adjacent
+letter in queries of 4–40 letters. The check stops after 50,000 tokens
+or 20,000 rows per source, so some alternatives may be missed.
+
+- **Ignore accents** finds `résumé` with `resume` in names and text. It
+  removes combining marks on Latin letters only.
+- **Flexible spacing** treats spaces, tabs and line breaks within a passage
+  as one space. Punctuation still matters.
+- **Match case** distinguishes `API` from `api` in names and text. Meaning
+  queries stay case-insensitive.
+- **Smart filters** interprets supported English phrases locally. Try
+  `Excel files about salaries modified last month`, `PDFs modified yesterday`
+  or `files modified today`. Supported types include Excel files,
+  spreadsheets, Word documents, PDFs, text files, photos and images. Date
+  suffixes include today, yesterday, this or last month, and this or last
+  year, using the desktop's current UTC offset. With only filters, the
+  results list matching files. Turn this option off to find those words
+  literally.
+
+Smart filters start on. The other options start off. Result tabs retain
+the choices used when searching. These controls apply to local search,
+not the separate Ask AI action. Accent and case options can make searches
+slower on large indexes because they compare original file names.
+
+By default, exact text and meaning queries use Unicode case folding. For example,
+`STRASSE` matches `Straße` in exact text. Accents remain significant in
+exact text, so `café` and `cafe` are different. Previews retain the original
+spelling. The model still processes indexed passages using its own tokenizer,
+so a custom model can use capitalization in documents. Existing vectors
+remain valid and no reindex is needed.
+
+Select a file type to narrow a list. Right-click a result to open it,
+choose another app (Windows), show it in Explorer or copy its path.
+
+Extraction can change formatting. A string split across indexed passages
+will not match. Try a shorter fragment if a sentence is missing. Queries
+without a usable word after a space can scan all indexed text in scope.
+CLI keyword and hybrid search retain their word-based matching.
+
+**Duplicates** groups byte-identical files by copy count, highest first,
+then by file size. Counts apply within the selected folder and type.
+Review the paths before recycling any copies.
 
 After a scan, the same background worker reads the text of documents (Word
 `.docx`/`.odt`, Excel `.xlsx`/`.xls`/`.ods`, PowerPoint `.pptx`/`.odp`, PDF,
 plain text, Markdown, CSV, HTML, `.eml`) so a search also finds words inside
 them, with a short excerpt and the page, slide or sheet it came from.
-Password-protected, damaged, scanned (image-only) and legacy `.doc`/`.ppt`
-files are still found by name and are counted as "could not be read".
+Password-protected, damaged and legacy `.doc`/`.ppt` files can still be
+found by name when text extraction fails.
 
-Semantic (meaning-based) search is optional and off until you download the
-built-in English model (BGE small, about 134 MB, from Hugging Face; model
-downloads are Trantor's only network access and happen only when you ask) or point
-Trantor at your own ONNX embedding model folder. Everything then runs
-offline: documents are embedded in the background and a search for "pump
-pressure problems" also finds a report that only says "the reservoir pump
-lost pressure". File-name matches always come first. If the model is already
-on disk (an earlier download, even one interrupted just before it finished
-installing), a new Trantor build uses it without downloading again.
+### Highlighted previews and optional OCR
+
+Open an **Exact text** result. In the preview, **F3** moves to the next
+match and **Shift+F3** goes back. The active occurrence is orange and
+other visible matches are yellow. The surrounding text keeps the original
+spelling. Indexed page, slide or sheet locations appear when available.
+Meaning results show their related excerpt in blue. Very frequent matches
+are limited to the first 10,000 in the preview.
+
+Select **Show PDF page** to render one page locally. Use the page arrows
+and zoom slider. **Locate text on page with OCR** draws approximate word
+boxes for exact text matches. **Show image matches** does this on supported
+photos and screenshots. These actions process the selected page or image
+on demand, even if background OCR is off. A text preview still works if
+Windows cannot render or recognize the page.
+
+In **Settings → Indexing → Document previews & recognition**, choose
+whether to render PDFs automatically or index scanned PDFs and images.
+All three start off. Text highlights and Quiet OCR start on. No separate
+model download or API key is needed for these features.
+
+- **Windows OCR** is the default. To try English PP-OCRv5 Mobile, use
+  **OCR engine → Download PaddleOCR English · 12.7 MB** in the same settings.
+  The full Windows package includes the required `onnxruntime.dll`.
+  Downloading fetches the [detector](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx)
+  and [English recognizer and dictionary](https://huggingface.co/PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx)
+  from Hugging Face. Cancel and resume with the same button. Files are
+  verified against pinned SHA-256 digests. Only the download needs the network.
+  Select **PaddleOCR · English**, then enable photos or scans as needed.
+  The new engine applies to future OCR and on-demand overlays. It keeps
+  earlier results, so a new overlay can differ from existing indexed text.
+  PaddleOCR marks lines and works best on upright printed text. It runs
+  one inference at a time with one CPU thread per session. Switch back to
+  Windows OCR at any time. If an engine fails, use **Retry failed OCR files**
+  after switching or repairing it.
+- Windows OCR uses an installed recognition language from your profile.
+  It reads PNG, JPEG, BMP and TIFF files and PDFs with no indexed text.
+  Mixed PDFs with an existing text layer are skipped. Large images can
+  exceed the Windows recognition limit. Each PDF is limited to 100 pages
+  and about 4 MiB of recognized text. The folder size limit still applies,
+  with a 64 MiB ceiling for native reads.
+- The indexer handles one OCR file at a time after other work. Quiet mode
+  aims to rest for three times each page's processing time (at least 500 ms).
+  Balanced mode rests for the same time (at least 100 ms). These are
+  pacing targets. Windows controls threads during a recognition call.
+- **Pause indexing** stops OCR between pages. An interrupted file starts
+  over on resume. Failed items are recorded. Correct the issue and choose
+  **Retry failed OCR files**. Disabling recognition keeps the indexed
+  text. Removing a folder from the index removes its indexed text.
+- OCR runs on your computer. Recognized text becomes ordinary searchable
+  content, including for any separately enabled embedding and AI features.
+  Existing indexes need no migration.
+
+### Local multilingual search
+
+In Settings, open Search by meaning and choose English BGE small (134 MB),
+[Multilingual E5 small](https://huggingface.co/intfloat/multilingual-e5-small)
+(487 MB, MIT) or your own compatible ONNX folder. E5 supports queries
+in a different language from the document. For example, try `پانی کا دباؤ`
+against an English report on water pressure. Quality varies by language.
+
+Model downloads require a click and use pinned Hugging Face revisions.
+Both E5 files are checked against SHA-256 before installation. Queries,
+documents and embeddings stay local during search. Each model builds
+its own vectors in the background. Switching back reuses existing vectors.
+Until indexing catches up, meaning results can be incomplete. If a download
+fails, check free space and connectivity, then retry. Names and text
+remain available without a model. No database migration is required.
 
 Files are grouped as Docs, Sheets, PDFs, Images, Videos, Code (split by
 language: "5 TypeScript, 4 Java...") and Programs (exe, dll, msi and other

@@ -60,6 +60,26 @@ fn only_same_size_non_empty_files_are_queued() {
 }
 
 #[test]
+fn most_copies_come_first_even_across_pages() {
+    let store = Store::open_in_memory().expect("store");
+    let root = add_root(&store, "pics");
+    scan(&store, &root, FILES);
+    for name in ["a.jpg", "b.jpg", "c.jpg", "x.pdf", "y.pdf"] {
+        let f = record(&store, &root, name);
+        let hash = if name.ends_with("jpg") { 1 } else { 2 };
+        assert!(store.save_hash(&f, &[hash; 32]).expect("save"));
+    }
+    let page = |offset| {
+        store
+            .list_duplicates(&ListFilter::default(), offset, 2)
+            .expect("page")
+    };
+    assert_eq!(names(&page(0).files), ["a.jpg", "b.jpg"]);
+    assert_eq!(names(&page(2).files), ["c.jpg", "x.pdf"]);
+    assert_eq!(names(&page(4).files), ["y.pdf"]);
+}
+
+#[test]
 fn hashes_form_sets_and_listing_groups_copies() {
     let store = Store::open_in_memory().expect("store");
     let root = add_root(&store, "pics");

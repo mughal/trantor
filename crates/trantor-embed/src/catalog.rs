@@ -33,6 +33,7 @@ pub struct BuiltinModel {
     pub license: &'static str,
     pub pooling: Pooling,
     pub query_prefix: &'static str,
+    pub passage_prefix: &'static str,
     pub min_similarity: f32,
     pub files: &'static [ModelFile],
 }
@@ -55,7 +56,7 @@ impl BuiltinModel {
             normalize: true,
             max_tokens: 512,
             query_prefix: self.query_prefix.into(),
-            passage_prefix: String::new(),
+            passage_prefix: self.passage_prefix.into(),
             min_similarity: self.min_similarity,
             dir: Default::default(),
         }
@@ -74,6 +75,7 @@ pub const BGE_SMALL_EN: BuiltinModel = BuiltinModel {
     description: "Fast English semantic search (384-dimensional vectors).",
     license: "MIT",
     pooling: Pooling::Cls,
+    passage_prefix: "",
     query_prefix: "Represent this sentence for searching relevant passages: ",
     // BGE scores unrelated English text around 0.4-0.5; 0.6 missed some
     // clear paraphrases in testing on Windows.
@@ -96,8 +98,41 @@ pub const BGE_SMALL_EN: BuiltinModel = BuiltinModel {
     ],
 };
 
+/// intfloat/multilingual-e5-small, ONNX and tokenizer from the same revision.
+/// https://huggingface.co/intfloat/multilingual-e5-small
+pub const MULTILINGUAL_E5: BuiltinModel = BuiltinModel {
+    id: "multilingual-e5-small",
+    version: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    display_name: "Multilingual E5 small",
+    description: "Search across languages with a local multilingual model.",
+    license: "MIT",
+    pooling: Pooling::Mean,
+    query_prefix: "query: ",
+    passage_prefix: "passage: ",
+    // Initial cutoff, to be evaluated on a multilingual relevance fixture.
+    min_similarity: 0.8,
+    files: &[
+        ModelFile {
+            name: crate::MODEL_FILE,
+            url: "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx/model.onnx",
+            digest: Digest::Sha256(
+                "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
+            ),
+            size: 470_268_510,
+        },
+        ModelFile {
+            name: crate::TOKENIZER_FILE,
+            url: "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/tokenizer.json",
+            digest: Digest::Sha256(
+                "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+            ),
+            size: 17_082_730,
+        },
+    ],
+};
+
 /// Every downloadable model.
-pub const MODELS: &[BuiltinModel] = &[BGE_SMALL_EN];
+pub const MODELS: &[BuiltinModel] = &[BGE_SMALL_EN, MULTILINGUAL_E5];
 
 /// The default model.
 #[must_use]
@@ -122,5 +157,14 @@ mod tests {
             }
         }
         assert_eq!(default_model().config().pooling, Pooling::Cls);
+        let multilingual = MULTILINGUAL_E5.config();
+        assert_eq!(multilingual.pooling, Pooling::Mean);
+        assert_eq!(multilingual.query_prefix, "query: ");
+        assert_eq!(multilingual.passage_prefix, "passage: ");
+        assert_ne!(
+            multilingual.namespace_key(),
+            default_model().config().namespace_key()
+        );
+        assert_eq!(MULTILINGUAL_E5.download_size(), 487_351_240);
     }
 }

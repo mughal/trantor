@@ -23,6 +23,8 @@ pub mod download;
 pub mod magika;
 mod onnx;
 
+#[cfg(feature = "ort")]
+pub use onnx::ImageSession;
 pub use onnx::{OnnxEmbedder, ort_status};
 
 use serde::{Deserialize, Serialize};

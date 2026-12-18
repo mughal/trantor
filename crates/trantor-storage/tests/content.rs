@@ -339,3 +339,161 @@ fn pending_documents_mark_content_results_incomplete() {
         .expect("find");
     assert!(!page.index_incomplete);
 }
+
+#[test]
+fn literal_strings_keep_symbols_and_rank_by_count() {
+    let (store, root) = scanned(&["one.txt", "two.md", "other.txt"]);
+    for (name, text) in [
+        ("one.txt", "C++_100% [Été]"),
+        ("two.md", "C++_100% [ÉTÉ] then c++_100% [été]"),
+        ("other.txt", "C 100 été"),
+    ] {
+        let file = record(&store, &root, name);
+        store
+            .save_extraction(&file, &extraction(vec![chunk(0, text, Some(3))]))
+            .expect("save");
+    }
+    let cancel = CancelToken::new();
+    let mut req = SearchRequest::new("c++_100% [été]");
+    req.limit = 1;
+    let found = store.find_literal(&req, &[], &cancel).expect("literal");
+    assert_eq!(found.page.total, Some(2));
+    assert_eq!(found.extensions.len(), 2);
+    let first = &found.page.hits[0];
+    assert_eq!(first.file_name, "two.md");
+    assert!(first.excerpt.as_deref().expect("excerpt").contains("[ÉTÉ]"));
+    assert_eq!(first.provenance.as_ref().expect("location").page, Some(3));
+    req.offset = 1;
+    assert_eq!(
+        store
+            .find_literal(&req, &[], &cancel)
+            .expect("page")
+            .page
+            .hits[0]
+            .file_name,
+        "one.txt"
+    );
+    let symbols = SearchRequest::new("++_");
+    assert_eq!(
+        store
+            .find_literal(&symbols, &["md".into()], &cancel)
+            .expect("symbols")
+            .page
+            .total,
+        Some(1)
+    );
+    cancel.cancel();
+    assert!(store.find_literal(&req, &[], &cancel).is_err());
+}
+
+#[test]
+fn literal_case_folding_preserves_original_text_and_accents() {
+    let (store, root) = scanned(&["street.txt"]);
+    let file = record(&store, &root, "street.txt");
+    let text = "Die Straße, die STRASSE. An oﬃce. ΟΣ ςσ café.";
+    store
+        .save_extraction(&file, &extraction(vec![chunk(0, text, Some(7))]))
+        .expect("save");
+    for (query, expected) in [
+        ("DIE STRASSE", 2),
+        ("die Straße", 2),
+        ("an OFFICE", 1),
+        ("οσ ΣΣ", 1),
+        ("CAFÉ", 1),
+        ("cafe", 0),
+        ("die-Strasse", 0),
+    ] {
+        let result = store
+            .find_literal(&SearchRequest::new(query), &[], &CancelToken::new())
+            .expect("search");
+        assert_eq!(
+            result.occurrences.get(&file.id).copied().unwrap_or(0),
+            expected,
+            "{query}"
+        );
+        if expected > 0 {
+            let excerpt = result.page.hits[0].excerpt.as_deref().expect("excerpt");
+            assert!(text.contains(excerpt));
+        }
+    }
+}
+
+#[test]
+fn relaxed_matches_stay_scoped_and_leave_literals_unchanged() {
+    use trantor_storage::TextOptions;
+    let (store, root) = scanned(&["Résumé.txt"]);
+    let file = record(&store, &root, "Résumé.txt");
+    let other = add_root(&store, "elsewhere");
+    let body = "Résumé\r\n  of\tReceipts. receipt reçu";
+    store
+        .save_extraction(&file, &extraction(vec![chunk(0, body, None)]))
+        .expect("save");
+    let cancel = CancelToken::new();
+    let mut req = SearchRequest::new("reciept");
+    let mut opts = TextOptions::default();
+    assert_eq!(
+        store
+            .spelling_hint(&req, opts, &cancel)
+            .expect("hint")
+            .as_deref(),
+        Some("receipt")
+    );
+    req.filters.roots = vec![other.id];
+    assert!(
+        store
+            .spelling_hint(&req, opts, &cancel)
+            .expect("scope")
+            .is_none()
+    );
+    req.filters.roots = vec![root.id];
+    req.query = "resume".into();
+    assert!(
+        store
+            .find_literal(&req, &[], &cancel)
+            .expect("strict")
+            .page
+            .hits
+            .is_empty()
+    );
+    opts.ignore_accents = true;
+    assert_eq!(
+        store
+            .find_from_with(&req, HitSource::Names, &[], &cancel, opts)
+            .expect("names")
+            .hits
+            .len(),
+        1
+    );
+    req.query = "resume of receipts".into();
+    opts.flexible_spaces = true;
+    let hit = store
+        .find_literal_with(&req, &[], &cancel, opts)
+        .expect("flex");
+    assert_eq!(hit.page.hits[0].excerpt.as_deref(), Some(body));
+    opts.match_case = true;
+    assert!(
+        store
+            .find_literal_with(&req, &[], &cancel, opts)
+            .expect("case")
+            .page
+            .hits
+            .is_empty()
+    );
+    req.query = "Resume".into();
+    assert_eq!(
+        store
+            .find_from_with(&req, HitSource::Names, &[], &cancel, opts)
+            .expect("capital")
+            .hits
+            .len(),
+        1
+    );
+    req.query = "resume".into();
+    assert!(
+        store
+            .find_from_with(&req, HitSource::Names, &[], &cancel, opts)
+            .expect("lower")
+            .hits
+            .is_empty()
+    );
+}

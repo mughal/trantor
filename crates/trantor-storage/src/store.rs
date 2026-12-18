@@ -61,6 +61,7 @@ impl Store {
     pub fn open_with(path: &Path, options: StoreOptions) -> TrantorResult<Self> {
         let writer = crate::open(path)?;
         quick_check(&writer)?;
+        crate::text_match::register(&writer)?;
         let readers = (0..options.readers)
             .map(|_| open_reader(path).map(Mutex::new))
             .collect::<TrantorResult<Vec<_>>>()?;
@@ -79,8 +80,10 @@ impl Store {
     }
 
     pub fn open_in_memory_with_clock(clock: Clock) -> TrantorResult<Self> {
+        let writer = crate::open_in_memory()?;
+        crate::text_match::register(&writer)?;
         Ok(Self {
-            writer: Mutex::new(crate::open_in_memory()?),
+            writer: Mutex::new(writer),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
             clock,
@@ -184,6 +187,7 @@ fn open_reader(path: &Path) -> TrantorResult<Connection> {
     )
     .map_err(to_err)?;
     configure(&conn, false)?;
+    crate::text_match::register(&conn)?;
     conn.pragma_update(None, "query_only", "ON")
         .map_err(to_err)?;
     Ok(conn)

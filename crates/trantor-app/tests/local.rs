@@ -374,6 +374,18 @@ fn semantic_search_finds_meaning_with_own_model_folder() {
     let meaning = o.section(SearchSection::Meaning).expect("meaning");
     assert!(meaning.unavailable.is_none());
     assert!(meaning.total() >= 1);
+    let ranked = |query| {
+        app.search_section(query, &[root.id], SearchSection::Meaning, None)
+            .expect("semantic")
+            .hits
+            .into_iter()
+            .map(|hit| (hit.file_id, hit.score))
+            .collect::<Vec<_>>()
+    };
+    let lower = ranked("water valve");
+    assert!(!lower.is_empty());
+    assert_eq!(lower, ranked("WATER VALVE"));
+    assert_eq!(lower, ranked("Water VaLvE"));
 
     app.disable_semantic().expect("off");
     assert_eq!(app.semantic_status().state, SemanticState::Off);
@@ -481,6 +493,22 @@ fn search_overview_splits_names_text_and_types() {
     trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false, &|_| {})
         .expect("extract");
 
+    for (query, expected) in [
+        ("BUDGET plan for", 1),
+        ("plan budget", 0),
+        ("budget  plan", 0),
+        ("budget.", 1),
+        ("udget pl", 1),
+    ] {
+        let overview = app.search_overview(query, &[]).expect("overview");
+        let card = overview.section(SearchSection::Content).expect("literal");
+        assert_eq!(card.total(), expected, "{query}");
+        let page = app
+            .search_section(query, &[root.id], SearchSection::Content, None)
+            .expect("tab");
+        assert_eq!(page.total, Some(expected), "{query}");
+        assert!(card.top.iter().all(|file| file.times == Some(1)));
+    }
     let o = app.search_overview("budget", &[]).expect("overview");
     let names = o.section(SearchSection::Names).expect("names");
     assert_eq!(
@@ -629,4 +657,358 @@ fn programs_and_code_are_grouped_by_content_and_language() {
         trantor_app::MagikaState::Ready,
         "the model is never downloaded by itself"
     );
+}
+
+#[test]
+fn smart_filters_apply_to_both_cards_and_open_tabs() {
+    use trantor_app::{SearchPlan, SearchSection, TextOptions};
+    let files = tempfile::tempdir().expect("files");
+    let data = tempfile::tempdir().expect("data");
+    for name in ["Salaries.txt", "Salaries.md"] {
+        std::fs::write(files.path().join(name), "Salaries\n   report").expect("write");
+    }
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("root");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false, &|_| {})
+        .expect("extract");
+    let plan = |query| {
+        SearchPlan::parse(
+            query,
+            &[root.id],
+            TextOptions {
+                flexible_spaces: true,
+                ..Default::default()
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+    };
+    let filtered = plan("Text files about Salaries modified today");
+    let overview = app.planned_overview(&filtered).expect("cards");
+    for section in [SearchSection::Names, SearchSection::Content] {
+        assert_eq!(overview.section(section).expect("card").total(), 1);
+        let page = app
+            .planned_section(&filtered, section, Some(FileCategory::Docs))
+            .expect("tab");
+        assert_eq!(page.total, Some(1));
+        assert_eq!(page.hits[0].file_name, "Salaries.txt");
+    }
+    assert_eq!(
+        app.planned_overview(&plan("Text files modified yesterday"))
+            .expect("date")
+            .total(),
+        0
+    );
+    assert_eq!(
+        app.planned_overview(&plan("Text files"))
+            .expect("type")
+            .total(),
+        1
+    );
+    let flexible = plan("Text files about Salaries report");
+    let hit = app
+        .planned_section(&flexible, SearchSection::Content, None)
+        .expect("literal");
+    assert_eq!(
+        app.planned_matches(hit.hits[0].file_id, &flexible)
+            .expect("count")
+            .expect("text")
+            .times(),
+        1
+    );
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn installed_multilingual_fixture_finds_an_english_report_from_urdu() {
+    // The tiny synthetic ONNX model has predefined water/valve vectors.
+    // Alias its input vocabulary locally to exercise the multilingual path.
+    let data = tempfile::tempdir().expect("data");
+    let files = tempfile::tempdir().expect("files");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-embed-model");
+    let model = &trantor_embed::catalog::MULTILINGUAL_E5;
+    let folder = trantor_embed::download::model_dir(&data.path().join("models"), model);
+    std::fs::create_dir_all(&folder).expect("models");
+    std::fs::copy(fixture.join("model.onnx"), folder.join("model.onnx")).expect("fixture");
+    let tokens = std::fs::read_to_string(fixture.join("tokenizer.json"))
+        .expect("tokens")
+        .replace("\"water\"", "\"پانی\"")
+        .replace("\"valve\"", "\"والو\"");
+    std::fs::write(folder.join("tokenizer.json"), tokens).expect("write");
+    let mut cfg = model.config();
+    cfg.min_similarity = 0.3;
+    std::fs::write(
+        folder.join(trantor_embed::CONFIG_FILE),
+        serde_json::to_vec(&cfg).expect("config"),
+    )
+    .expect("save");
+    assert!(trantor_embed::download::is_installed(
+        &data.path().join("models"),
+        model
+    ));
+    std::fs::write(
+        files.path().join("report.txt"),
+        "The reservoir pump lost pressure at night.",
+    )
+    .expect("report");
+    std::fs::write(
+        files.path().join("menu.txt"),
+        "Cake and food for the party.",
+    )
+    .expect("menu");
+    let app = app(data.path(), false);
+    let root = app.add_root(files.path()).expect("add");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false, &|_| {})
+        .expect("extract");
+    app.use_multilingual_model().expect("choose installed");
+    assert_eq!(app.embed_now(&|_| {}).expect("embed"), 2);
+    let result = app
+        .search_section(
+            "پانی والو",
+            &[root.id],
+            trantor_app::SearchSection::Meaning,
+            None,
+        )
+        .expect("search");
+    assert_eq!(result.hits[0].file_name, "report.txt");
+}
+
+#[test]
+fn preview_preferences_and_literal_spans_survive_restart() {
+    use trantor_app::preview::{Preferences, Request};
+    let data = tempfile::tempdir().expect("data");
+    let files = tempfile::tempdir().expect("files");
+    std::fs::write(
+        files.path().join("invoice.txt"),
+        "Résumé\n  due, then RESUME due.",
+    )
+    .expect("file");
+    let prefs = Preferences {
+        auto_pdf: true,
+        scans: true,
+        ..Default::default()
+    };
+    let id = {
+        let app = app(data.path(), false);
+        assert!(!app.preview_settings().images && !app.preview_settings().scans);
+        app.set_preview_settings(prefs).expect("settings");
+        let root = app.add_root(files.path()).expect("root");
+        app.scan_now(root.id, &CancelToken::new(), &|_| {})
+            .expect("scan");
+        trantor_app::content::extract_batch(app.store(), &CancelToken::new(), &|| false, &|_| {})
+            .expect("extract");
+        app.search(&SearchRequest::new("invoice"))
+            .expect("search")
+            .hits[0]
+            .file_id
+    };
+    let app = app(data.path(), false);
+    assert_eq!(app.preview_settings(), prefs);
+    let out = app.preview_task(Request {
+        file: id,
+        query: "resume due".into(),
+        options: trantor_app::TextOptions {
+            ignore_accents: true,
+            flexible_spaces: true,
+            match_case: false,
+        },
+        page: None,
+        overlay: false,
+    })()
+    .expect("preview");
+    assert_eq!(out.total, 2);
+    let p = &out.passages[0];
+    assert_eq!(&p.text[p.ranges[0].clone()], "Résumé\n  due");
+    assert_eq!(&p.text[p.ranges[1].clone()], "RESUME due");
+}
+
+#[cfg(all(windows, feature = "windows-documents"))]
+#[test]
+fn ocr_is_opt_in_and_pauses_and_does_not_retry_bad_images() {
+    let data = tempfile::tempdir().expect("data");
+    let files = tempfile::tempdir().expect("files");
+    std::fs::write(files.path().join("bad.png"), b"bad image").expect("file");
+    let app = app(data.path(), true);
+    app.pause_indexing().expect("pause");
+    let root = app.add_root(files.path()).expect("root");
+    app.scan_now(root.id, &CancelToken::new(), &|_| {})
+        .expect("scan");
+    assert!(
+        app.store()
+            .next_ocr(false, true)
+            .expect("pdf only")
+            .is_none()
+    );
+    let file = app
+        .store()
+        .next_ocr(true, false)
+        .expect("image")
+        .expect("pending");
+    app.set_preview_settings(trantor_app::preview::Preferences {
+        images: true,
+        ..Default::default()
+    })
+    .expect("enable");
+    std::thread::sleep(Duration::from_millis(650));
+    assert!(app.store().next_ocr(true, false).expect("paused").is_some());
+    app.resume_indexing().expect("resume");
+    let until = Instant::now() + Duration::from_secs(25);
+    while app.store().next_ocr(true, false).expect("poll").is_some() {
+        assert!(Instant::now() < until, "OCR never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    use trantor_domain::ports::FileRepository;
+    assert!(matches!(
+        app.store().file(file.id).expect("file").extractor,
+        trantor_domain::ExtractorStatus::Failed(_)
+    ));
+    app.pause_indexing().expect("pause");
+    app.retry_ocr().expect("retry");
+    assert!(
+        app.store()
+            .next_ocr(true, false)
+            .expect("pending")
+            .is_some()
+    );
+}
+
+#[cfg(all(windows, feature = "windows-documents"))]
+#[test]
+fn windows_ocr_indexes_screenshot_and_scanned_pdf() {
+    // CI need not have English OCR installed. Opt in for the real-engine smoke test.
+    if std::env::var_os("TRANTOR_TEST_WINDOWS_OCR").is_none() {
+        return;
+    }
+    use lopdf::{Document, Stream, dictionary};
+    use trantor_extract::native;
+    fn document(pixels: Option<image::RgbImage>) -> Vec<u8> {
+        let mut d = Document::with_version("1.5");
+        let pages = d.new_object_id();
+        let (resources, ops) = if let Some(pixels) = pixels {
+            let img = d.add_object(Stream::new(
+                dictionary! {
+                    "Type"=>"XObject","Subtype"=>"Image","Width"=>pixels.width(),
+                    "Height"=>pixels.height(),"ColorSpace"=>"DeviceRGB","BitsPerComponent"=>8
+                },
+                pixels.into_raw(),
+            ));
+            (
+                dictionary! {"XObject"=>dictionary!{"Im1"=>img}},
+                b"q 595 0 0 842 0 0 cm /Im1 Do Q".to_vec(),
+            )
+        } else {
+            let font = d.add_object(
+                dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"},
+            );
+            (
+                dictionary! {"Font"=>dictionary!{"F1"=>font}},
+                b"BT /F1 24 Tf 100 600 Td (Invoice number) Tj ET".to_vec(),
+            )
+        };
+        let contents = d.add_object(Stream::new(dictionary! {}, ops));
+        let page=d.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"Resources"=>resources,"Contents"=>contents,"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()]});
+        d.objects.insert(
+            pages,
+            dictionary! {"Type"=>"Pages","Count"=>1,"Kids"=>vec![page.into()]}.into(),
+        );
+        let root = d.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+        d.trailer.set("Root", root);
+        let mut bytes = vec![];
+        d.save_to(&mut bytes).expect("serialize");
+        bytes
+    }
+    let files = tempfile::tempdir().expect("root");
+    let data = tempfile::tempdir().expect("data");
+    let paddle = std::env::var_os("TRANTOR_TEST_PADDLE_DIR");
+    if let Some(source) = &paddle {
+        let dir = data.path().join("models/pp-ocrv5-mobile-en");
+        std::fs::create_dir_all(&dir).expect("model folder");
+        for name in ["det.onnx", "rec.onnx", "inference.yml", "installed"] {
+            std::fs::copy(Path::new(source).join(name), dir.join(name)).expect("model");
+        }
+    }
+    let png = native::render(&native::pdf(&document(None)).expect("pdf"), 1).expect("render");
+    let pixels = image::load_from_memory(&png).expect("decode").into_rgb8();
+    std::fs::write(files.path().join("screen.png"), png).expect("screenshot");
+    std::fs::write(files.path().join("scan.pdf"), document(Some(pixels))).expect("scan");
+    let app = app(data.path(), true);
+    let root = app.add_root(files.path()).expect("add");
+    app.set_preview_settings(trantor_app::preview::Preferences {
+        images: true,
+        scans: true,
+        paddle: paddle.is_some(),
+        ..Default::default()
+    })
+    .expect("enable");
+    app.request_rescan(root.id).expect("queue");
+    let until = Instant::now() + Duration::from_secs(45);
+    let hits = loop {
+        let page = app
+            .search_section(
+                "invoice number",
+                &[root.id],
+                trantor_app::SearchSection::Content,
+                None,
+            )
+            .expect("search");
+        if page.hits.len() == 2 {
+            break page.hits;
+        }
+        assert!(
+            Instant::now() < until,
+            "OCR not indexed: {:?}, {:?}",
+            app.last_error(),
+            page
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    for hit in hits {
+        assert_eq!(
+            app.store()
+                .content_info(hit.file_id)
+                .expect("lookup")
+                .expect("info")
+                .extractor,
+            if paddle.is_some() {
+                "paddle-ocr-en"
+            } else {
+                "windows-ocr"
+            }
+        );
+        let preview = app.preview_task(trantor_app::preview::Request {
+            file: hit.file_id,
+            query: "invoice number".into(),
+            options: Default::default(),
+            page: Some(1),
+            overlay: true,
+        })()
+        .expect("preview");
+        assert!(preview.image.is_some());
+        if paddle.is_some() {
+            assert!(!preview.boxes.is_empty());
+        } else {
+            assert_eq!(preview.boxes.len(), 2);
+        }
+    }
+    assert!(app.store().next_ocr(true, true).expect("cache").is_none());
+    use trantor_domain::ports::FileRepository;
+    let path = files.path().join("screen.png");
+    let old = app
+        .store()
+        .file_by_path(&path)
+        .expect("read")
+        .expect("entry");
+    std::fs::write(path, b"changed").expect("change file");
+    let result = app.preview_task(trantor_app::preview::Request {
+        file: old.id,
+        query: String::new(),
+        options: Default::default(),
+        page: Some(1),
+        overlay: false,
+    })();
+    assert!(result.expect_err("stale file").contains("changed"));
 }

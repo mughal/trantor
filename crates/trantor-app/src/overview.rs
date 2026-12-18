@@ -14,7 +14,7 @@ use trantor_domain::{MatchKind, Provenance, RootId, SearchHit, SearchPage, Searc
 pub enum SearchSection {
     /// Every word in the file name (or its folder path).
     Names,
-    /// Every word found, as written, inside the document text.
+    /// Literal substring of an indexed passage in the desktop app.
     Content,
     /// Similar meaning (needs the optional search model). A file can be in
     /// this list and in [`Self::Content`]: each list stands on its own.
@@ -31,9 +31,9 @@ impl SearchSection {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Names => "File name matches",
-            Self::Content => "Exact words inside files",
-            Self::Meaning => "Close matches by meaning",
+            Self::Names => "Names & paths",
+            Self::Content => "Exact text",
+            Self::Meaning => "Similar meaning",
             Self::Hash => "Files with this SHA-256 hash",
         }
     }
@@ -43,7 +43,7 @@ impl SearchSection {
     pub const fn short(self) -> &'static str {
         match self {
             Self::Names => "Names",
-            Self::Content => "Text",
+            Self::Content => "Exact text",
             Self::Meaning => "Meaning",
             Self::Hash => "Hash",
         }
@@ -229,8 +229,7 @@ pub fn section_of(mut page: SearchPage, section: SearchSection) -> SearchPage {
 /// preview of an exact-words match.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MatchCount {
-    /// The whole search, words in order: how often it occurs. Only for
-    /// searches of two or more words.
+    /// Whole-query occurrences. Literal search also sets this for a single string.
     pub phrase: Option<u64>,
     /// Each word of the search and how often it occurs (the last word also
     /// as the start of a longer word, as the search itself matches it).
@@ -272,6 +271,39 @@ fn place(p: &Provenance) -> Option<String> {
     } else {
         p.sheet.as_ref().map(|s| format!("sheet {s}"))
     }
+}
+
+/// Count non-overlapping literal occurrences in the same units as find_literal.
+#[cfg(test)]
+pub(crate) fn literal_matches(query: &str, passages: &[(&str, &Provenance)]) -> MatchCount {
+    matches_with(query, passages, crate::TextOptions::default())
+}
+
+pub(crate) fn matches_with(
+    query: &str,
+    passages: &[(&str, &Provenance)],
+    options: crate::TextOptions,
+) -> MatchCount {
+    let needle = options.key(query.trim());
+    let mut out = MatchCount::default();
+    let mut total = 0;
+    if !needle.is_empty() {
+        for (text, prov) in passages {
+            let count = options.key(text).matches(&needle).count() as u64;
+            if count == 0 {
+                continue;
+            }
+            total += count;
+            out.passages += 1;
+            if let Some(location) = place(prov)
+                && !out.places.contains(&location)
+            {
+                out.places.push(location);
+            }
+        }
+    }
+    out.phrase = Some(total);
+    out
 }
 
 /// Count the words of `query` in a document's passages, the way the text
@@ -384,6 +416,14 @@ mod tests {
             ("No match here at all.", &p1),
             ("Final budget plan approved.", &p3),
         ];
+        let german = literal_matches("STRASSE", &[("Straße Straße", &p3)]);
+        assert_eq!(german.times(), 2);
+        assert_eq!(german.places, ["page 3"]);
+        let literal = literal_matches("budget plan", &text);
+        assert_eq!(literal.times(), 2);
+        assert_eq!(literal.places, ["page 1", "page 3"]);
+        assert_eq!(literal_matches("budget-plan", &text).times(), 1);
+        assert_eq!(literal_matches("plan budget", &text).times(), 0);
         let c = count_matches("budget plan", &text);
         assert_eq!(c.phrase, Some(3));
         assert_eq!(

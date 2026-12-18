@@ -94,7 +94,7 @@ pub struct DuplicateRow {
 /// One page of files that have at least one byte-identical copy.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DuplicatePage {
-    /// Ordered by set (largest files first), copies of a set adjacent.
+    /// Ordered by set (most copies first), copies of a set adjacent.
     pub files: Vec<FileRecord>,
     /// Files in all sets matching the filter.
     pub total_files: u64,
@@ -355,7 +355,7 @@ impl Store {
 
     /// One page of files that have a byte-identical copy among the files
     /// matching `filter` (sets are formed within the filter: the Images
-    /// list shows images that have an image copy). Largest files first,
+    /// list shows images that have an image copy). Most copies first,
     /// the copies of each set together, by path within a set.
     pub fn list_duplicates(
         &self,
@@ -380,7 +380,7 @@ impl Store {
                     "{dup_cte} SELECT {FILE_COLUMNS} FROM files f \
                        JOIN roots r ON r.id = f.root_id JOIN d ON d.h = f.content_hash \
                      WHERE {where_sql} \
-                     ORDER BY d.size DESC, d.h, f.path_key, f.id LIMIT ? OFFSET ?"
+                     ORDER BY d.n DESC, d.size DESC, d.h, f.path_key, f.id LIMIT ? OFFSET ?"
                 ))
                 .map_err(to_err)?;
             let mut rows = stmt

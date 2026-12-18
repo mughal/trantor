@@ -7,6 +7,8 @@
 #[cfg(feature = "gui")]
 mod actions;
 #[cfg(feature = "gui")]
+mod document;
+#[cfg(feature = "gui")]
 mod ui;
 
 #[cfg(feature = "gui")]

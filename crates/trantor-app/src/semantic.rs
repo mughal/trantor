@@ -218,10 +218,16 @@ impl Engine {
     /// Start downloading the built-in model on a new thread; it becomes the
     /// chosen model when the download verifies.
     pub fn start_download(self: &Arc<Self>) -> TrantorResult<()> {
+        self.start_builtin(catalog::default_model())
+    }
+
+    pub(crate) fn start_builtin(
+        self: &Arc<Self>,
+        model: &'static catalog::BuiltinModel,
+    ) -> TrantorResult<()> {
         if self.downloading.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let model = catalog::default_model();
         if trantor_embed::download::is_installed(&self.models_dir, model) {
             // Already here: use it, no network.
             self.downloading.store(false, Ordering::Release);
@@ -274,7 +280,10 @@ impl Engine {
                 }
                 me.downloading.store(false, Ordering::Release);
             })
-            .map_err(|e| TrantorError::internal(format!("start download: {e}")))?;
+            .map_err(|e| {
+                self.downloading.store(false, Ordering::Release);
+                TrantorError::internal(format!("start download: {e}"))
+            })?;
         Ok(())
     }
 
@@ -432,7 +441,9 @@ impl Engine {
         };
         request.validate()?;
         let window = (request.offset + request.limit).min(SearchRequest::MAX_LIMIT);
-        let q = loaded.embedder.embed_query(request.query.trim())?;
+        let q = loaded
+            .embedder
+            .embed_query(&semantic_query(&request.query))?;
         let sem = store.semantic_search(
             loaded.ns,
             &q,
@@ -468,6 +479,20 @@ impl Engine {
             index_incomplete: incomplete || counts.pending > 0,
         })
     }
+}
+
+/// Normalize only user input. Preserve model instructions and original passages.
+fn semantic_query(query: &str) -> String {
+    unicase::UniCase::new(query.trim()).to_folded_case()
+}
+
+#[test]
+fn case_variants_reach_the_tokenizer_identically() {
+    assert_eq!(
+        semantic_query("  Straße Σς  "),
+        semantic_query("STRASSE σΣ")
+    );
+    assert_ne!(semantic_query("résumé"), semantic_query("resume"));
 }
 
 fn to_hit(h: SemanticHit) -> SearchHit {

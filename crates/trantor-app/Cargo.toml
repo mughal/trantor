@@ -9,7 +9,8 @@ repository.workspace = true
 license.workspace = true
 
 [features]
-default = ["semantic", "integrity", "vision", "llm"]
+windows-documents = ["trantor-extract/windows-documents"]
+default = ["windows-documents", "semantic", "integrity", "vision", "llm"]
 # Optional capabilities. The core (filename/content search) must build and run
 # with `--no-default-features`.
 semantic = ["dep:trantor-embed"]
@@ -18,6 +19,7 @@ vision = ["dep:trantor-vision"]
 llm = ["dep:trantor-llm"]
 
 [dependencies]
+unicase.workspace = true
 trantor-domain.workspace = true
 trantor-storage.workspace = true
 trantor-fs.workspace = true

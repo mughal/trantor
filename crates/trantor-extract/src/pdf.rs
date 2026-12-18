@@ -1,6 +1,6 @@
 //! PDF text per page via `lopdf`. Scripts, forms and attachments are
 //! ignored; only page content streams are decoded. Scanned PDFs (images
-//! only) yield no text and a warning; OCR is a later phase.
+//! only) yield a warning and may be queued separately for opt-in OCR.
 
 use crate::{DocSummary, Limits, Location, Parsed, Section};
 use lopdf::{Document, Object};
@@ -147,5 +147,32 @@ pub(crate) mod tests {
         let err =
             parse(b"%PDF-1.4 garbage", &Limits::default(), &CancelToken::new()).expect_err("bad");
         assert!(matches!(err.kind, ErrorKind::InvalidInput), "{err}");
+    }
+    #[cfg(all(windows, feature = "windows-documents"))]
+    #[test]
+    fn windows_pdf_roundtrip() {
+        use crate::native::*;
+        assert!(pdf(b"not a PDF").is_err());
+        let doc = pdf(&pdf_bytes(&["Budget report", "Invoice number"])).expect("load");
+        assert_eq!(doc.PageCount().expect("count"), 2);
+        assert!(render(&doc, 3).is_err());
+        let page = render(&doc, 2).expect("render");
+        assert!(page.starts_with(b"\x89PNG"));
+        let recognized = recognize(&page);
+        if std::env::var_os("TRANTOR_TEST_WINDOWS_OCR").is_some() {
+            eprintln!(
+                "Windows recognition: {:?}",
+                recognized.as_ref().map(|r| &r.text)
+            );
+            assert!(recognized.is_ok());
+        }
+        if let Ok(text) = recognized {
+            assert!(
+                text.text.to_lowercase().contains("invoice"),
+                "{}",
+                text.text
+            );
+            assert!(!text.words.is_empty());
+        }
     }
 }

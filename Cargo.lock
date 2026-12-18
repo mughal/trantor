@@ -4737,6 +4737,7 @@ dependencies = [
  "trantor-storage",
  "trantor-vision",
  "trash",
+ "unicase",
  "zip",
 ]
 
@@ -4809,6 +4810,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "trantor-domain",
+ "windows",
  "zip",
 ]
 
@@ -4864,6 +4866,7 @@ dependencies = [
  "tempfile",
  "time",
  "trantor-domain",
+ "unicase",
  "unicode-normalization",
 ]
 

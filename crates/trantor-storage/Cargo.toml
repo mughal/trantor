@@ -15,8 +15,9 @@ default = ["vectors-sqlite-vec"]
 vectors-sqlite-vec = ["dep:sqlite-vec"]
 
 [dependencies]
+unicase.workspace = true
 trantor-domain.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
